@@ -21,8 +21,9 @@ import json
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 
 from himlarcli import tests
 tests.is_virtual_env()
@@ -96,6 +97,14 @@ INSTANCE_COLUMNS = [('id', 'left'),
                     ('region', 'left'),
                     ('flavor', 'left'),
                     ('image', 'left')]
+
+# How many api requests to have in flight at once. The report spends
+# nearly all of its time waiting for answers rather than computing, so
+# the limit is how many answers the cloud is willing to produce in
+# parallel, not anything local. Nine metrics in three regions is 27
+# requests, and a handful at a time hides most of the latency without
+# putting a whole round of requests on one service at once.
+MAX_WORKERS = 8
 
 # Telemetry. The nrec-telemetry archive policy keeps 10 minute points
 # for 30 days, hourly points for a year and daily points for ten, and
@@ -265,6 +274,38 @@ def action_project():
     output_project(report)
 
 #---------------------------------------------------------------------
+# Resource listings
+#
+# One function per listing the report makes, so that the counts and the
+# tables ask for the same thing, and so that a listing can be handed to
+# in_parallel() as a job of its own.
+#---------------------------------------------------------------------
+def list_zones(project):
+    """The dns zones of a project. Designate is not region aware."""
+    logger.debug('=> list dns zones')
+    return designate_client().list_project_zones(project.id)
+
+def list_volumes(region, project, detailed=False):
+    """The volumes of a project in one region."""
+    logger.debug(f'=> list volumes in region {region}')
+    return cinder_client(region).get_volumes(
+        detailed=detailed, search_opts={'project_id': project.id})
+
+def list_images(region, project):
+    """
+    The private images owned by a project in one region. Public and
+    shared images are left out, since they are not the project's own.
+    """
+    logger.debug(f'=> list images in region {region}')
+    return glance_client(region).find_image(
+        filters={'owner': project.id, 'visibility': 'private'})
+
+def list_instances(region, project):
+    """The instances of a project in one region."""
+    logger.debug(f'=> list instances in region {region}')
+    return project_instances(region, project.id)
+
+#---------------------------------------------------------------------
 # Data collection
 #---------------------------------------------------------------------
 def collect_project(project, groups):
@@ -334,39 +375,47 @@ def collect_users(project):
         users[role].append(name.replace('-disabled', ' (disabled)'))
     return {role: sorted(names) for role, names in users.items() if names}
 
+# The kinds of per region resource the counts report, as
+# key -> listing function. Used to issue one job per kind and region,
+# and to put the answers back where they belong.
+COUNTED = (('volumes', list_volumes),
+           ('images', list_images),
+           ('instances', list_instances))
+
 def collect_counts(project):
     """
     Count the resources of the project without listing them. Zones are
     global, the rest are counted per region, so that the report shows
     where the resources are.
+
+    The listings do not depend on each other, so all of them are asked
+    for at once: one job per kind and region, plus one for the zones.
     """
-    counts = {'zones': len(designate_client().list_project_zones(project.id))}
-    for key in ('volumes', 'images', 'instances'):
+    used = sorted(regions)
+    designate_client()
+    prewarm(used, cinder_client, glance_client, nova_client)
+    jobs = [partial(list_zones, project)]
+    jobs += [partial(lister, region, project)
+             for region in used for _key, lister in COUNTED]
+    results = iter(in_parallel(jobs))
+    counts = {'zones': len(next(results))}
+    for key, _lister in COUNTED:
         counts[key] = {}
-    for region in sorted(regions):
-        logger.debug(f'=> count resources in region {region}')
-        volumes = cinder_client(region).get_volumes(
-            search_opts={'project_id': project.id})
-        images = glance_client(region).find_image(
-            filters={'owner': project.id, 'visibility': 'private'})
-        instances = project_instances(region, project.id)
-        counts['volumes'][region] = len(volumes)
-        counts['images'][region] = len(images)
-        counts['instances'][region] = len(instances)
+    for region in used:
+        for key, _lister in COUNTED:
+            counts[key][region] = len(next(results))
     return counts
 
 def collect_zones(project):
     """The dns zones of the project. Designate is not region aware."""
     return [{'id': zone['id'], 'name': zone['name']}
-            for zone in designate_client().list_project_zones(project.id)]
+            for zone in list_zones(project)]
 
 def collect_volumes(project):
     """The volumes of the project, in every selected region."""
     volumes = []
-    for region in sorted(regions):
-        logger.debug(f'=> list volumes in region {region}')
-        found = cinder_client(region).get_volumes(
-            detailed=True, search_opts={'project_id': project.id})
+    for region, found in per_region(cinder_client, list_volumes,
+                                    project, True):
         for volume in found:
             volumes.append({'id': volume.id,
                             'size': f'{volume.size} GiB',
@@ -381,10 +430,8 @@ def collect_images(project):
     are left out, since they are not the project's own resources.
     """
     images = []
-    for region in sorted(regions):
-        logger.debug(f'=> list images in region {region}')
-        filters = {'owner': project.id, 'visibility': 'private'}
-        for image in glance_client(region).find_image(filters=filters):
+    for region, found in per_region(glance_client, list_images, project):
+        for image in found:
             size = image.size if isinstance(image.size, int) else None
             images.append({'id': image.id,
                            'name': image.name,
@@ -399,9 +446,7 @@ def collect_images(project):
 def collect_instances(project):
     """The instances of the project, in every selected region."""
     instances = []
-    for region in sorted(regions):
-        logger.debug(f'=> list instances in region {region}')
-        found = project_instances(region, project.id)
+    for region, found in per_region(nova_client, list_instances, project):
         for instance in found:
             ipv4, ipv6 = instance_addresses(instance)
             user = get_object('user', instance.user_id)
@@ -473,8 +518,10 @@ def collect_telemetry(project, period, groups):
     about disks or interfaces at all.
     """
     start, end = period
-    instances = [(region, instance) for region in sorted(regions)
-                 for instance in project_instances(region, project.id)]
+    instances = [(region, instance)
+                 for region, found in per_region(nova_client, list_instances,
+                                                 project)
+                 for instance in found]
     telemetry = {
         'start': fmt_time(start),
         'end': fmt_time(end),
@@ -486,15 +533,43 @@ def collect_telemetry(project, period, groups):
                                     for _region, instance in instances)}
     if not instances:
         return telemetry
-    for group in groups:
-        for key in GROUP_SERIES[group]:
-            telemetry[key] = collect_series(project, instances, period, key)
+    keys = [key for group in groups for key in GROUP_SERIES[group]]
+    fetched = fetch_all_series(project, instances, period, keys)
+    for key in keys:
+        telemetry[key] = collect_series(period, key, fetched[key])
     return telemetry
 
-def collect_series(project, instances, period, key):
+def fetch_all_series(project, instances, period, keys):
+    """
+    Fetch every series the report needs, as {series key: [(instance id,
+    rows)]} with one entry per resource that answered.
+
+    One request per metric and region, all of them asked for at once.
+    Each request stands on its own - gnocchi is asked about one metric
+    in one region - so the whole round costs about as much as its
+    slowest request rather than the sum of them. That matters more here
+    than anywhere else in the report: the aggregation is done by the
+    server, which makes each of these requests a slow one.
+    """
+    by_region = sorted(instances_by_region(instances).items())
+    prewarm([region for region, _ids in by_region], gnocchi_client)
+    jobs, labels = [], []
+    for key in keys:
+        resource_type, metric, aggregation, _unit, _convert = SERIES[key]
+        for region, instance_ids in by_region:
+            labels.append(key)
+            jobs.append(partial(fetch_series, region, resource_type, metric,
+                                aggregation, period, project.id,
+                                instance_ids))
+    fetched = {key: [] for key in keys}
+    for key, found in zip(labels, in_parallel(jobs)):
+        fetched[key] += found
+    return fetched
+
+def collect_series(period, key, fetched):
     """
     Collect one series: the project's total of one metric over the
-    period, summed over whichever of its resources report it.
+    period, summed over whichever of its resources reported it.
 
     The series of each resource are summed here rather than by gnocchi,
     onto one grid of TELEMETRY_BUCKETS buckets, so that the sum is of
@@ -502,22 +577,19 @@ def collect_series(project, instances, period, key):
     reported at, and so that the report can say how many instances had
     measures.
     """
-    resource_type, metric, aggregation, unit, convert = SERIES[key]
+    _resource_type, metric, aggregation, unit, convert = SERIES[key]
     series = []
     owners = set()
     collected = 0
-    for region, instance_ids in sorted(instances_by_region(instances).items()):
-        for instance_id, rows in fetch_series(region, resource_type, metric,
-                                              aggregation, period, project.id,
-                                              instance_ids):
-            collected += 1
-            interval, points = pick_granularity(rows)
-            if not points:
-                continue
-            owners.add(instance_id)
-            series.append(bucket_series(
-                [(timestamp, convert(value, interval))
-                 for timestamp, value in points], period))
+    for instance_id, rows in fetched:
+        collected += 1
+        interval, points = pick_granularity(rows)
+        if not points:
+            continue
+        owners.add(instance_id)
+        series.append(bucket_series(
+            [(timestamp, convert(value, interval))
+             for timestamp, value in points], period))
     # 'collected' counts the resources gnocchi answered for, which for
     # a disk or an interface is more than one per instance;
     # 'reporting' counts instances either way, so the charts read
@@ -1091,6 +1163,51 @@ def format_count(count):
 #---------------------------------------------------------------------
 # Helper functions
 #---------------------------------------------------------------------
+def in_parallel(jobs):
+    """
+    Run jobs and return their results as a list, in the order the jobs
+    were given rather than the order they finished in.
+
+    Each job is a callable taking no arguments. Everything run this way
+    is an independent api request, and a request spends its time
+    waiting for an answer with no python running, so threads shorten a
+    round of them to about its slowest request. A job raising
+    propagates out of here, as it would had the jobs been run one after
+    the other, so a failed request abandons the report rather than
+    printing it with a hole in it.
+    """
+    if len(jobs) < 2:
+        return [job() for job in jobs]
+    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(jobs))) as pool:
+        # Submit every job before waiting for the first answer.
+        futures = [pool.submit(job) for job in jobs]
+        return [future.result() for future in futures]
+
+def per_region(client, lister, *args):
+    """
+    Run one listing in every selected region at once, and return
+    [(region, what it found)] in region order. The client the listing
+    needs is built here, before the jobs start.
+    """
+    used = sorted(regions)
+    prewarm(used, client)
+    return list(zip(used, in_parallel([partial(lister, region, *args)
+                                       for region in used])))
+
+def prewarm(used, *factories):
+    """
+    Build the clients a round of parallel jobs is about to use, while
+    nothing else is running.
+
+    A client parses config.ini and sets up an authenticated session,
+    and lru_cache does not keep two threads from doing that at the same
+    time for the same region, so the jobs are handed clients that
+    already exist instead of racing to build them.
+    """
+    for factory in factories:
+        for region in used:
+            factory(region)
+
 @lru_cache(maxsize=None)
 def designate_client():
     """The designate client. Designate is not region aware."""
