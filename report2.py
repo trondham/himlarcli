@@ -117,13 +117,29 @@ CPU_AGGREGATION = 'rate:mean'
 # its cpu use can reach - and unlike the flavors of the instances
 # running now, it follows instances created and deleted in the period.
 VCPUS_METRIC = 'vcpus'
-VCPUS_AGGREGATION = 'mean'
 
-# Memory in order of preference: what the guest reports using, what is
-# resident on the hypervisor, and - only if neither is collected - what
-# the flavor allocated. All three are in MiB.
-MEMORY_METRICS = ('memory.usage', 'memory.resident', 'memory')
-MEMORY_AGGREGATION = 'mean'
+# The three memory metrics are three different quantities, not
+# fallbacks for one another: 'memory' is what the flavor allocated,
+# 'memory.resident' is what the instance occupies on the hypervisor,
+# and 'memory.usage' is what the guest reports using. The chart draws
+# resident under an allocated ceiling and reports the guest figure in
+# its summary, so that it means the same thing on every project rather
+# than changing with whichever metric the instances happen to have.
+MEMORY_RESIDENT_METRIC = 'memory.resident'
+MEMORY_ALLOCATED_METRIC = 'memory'
+MEMORY_USAGE_METRIC = 'memory.usage'
+
+# The metrics that are plain gauges, as metric -> (unit, scale). They
+# need no more than summing over the instances and a unit conversion:
+# the memory metrics are reported in MiB.
+GAUGE_AGGREGATION = 'mean'
+GAUGE_METRICS = {VCPUS_METRIC: ('vcpus', 1.0),
+                 MEMORY_RESIDENT_METRIC: ('GiB', 1 / 1024),
+                 MEMORY_ALLOCATED_METRIC: ('GiB', 1 / 1024),
+                 MEMORY_USAGE_METRIC: ('GiB', 1 / 1024)}
+
+# Which collected series is drawn as a ceiling over which chart.
+CHART_CEILINGS = {'cpu': 'vcpus', 'memory_resident': 'memory_allocated'}
 
 # Chart geometry. The columns are drawn with the eighth-height block
 # glyphs, so a row is worth eight steps of resolution.
@@ -378,8 +394,13 @@ def collect_telemetry(project, period):
     names = {instance.id: instance_metric_names(region, instance)
              for region, instance in instances}
     telemetry['cpu'] = collect_cpu(instances, names, period)
-    telemetry['vcpus'] = collect_vcpus(instances, names, period)
-    telemetry['memory'] = collect_memory(instances, names, period)
+    telemetry['vcpus'] = collect_gauge(instances, names, VCPUS_METRIC, period)
+    telemetry['memory_resident'] = collect_gauge(
+        instances, names, MEMORY_RESIDENT_METRIC, period)
+    telemetry['memory_allocated'] = collect_gauge(
+        instances, names, MEMORY_ALLOCATED_METRIC, period)
+    telemetry['memory_usage'] = collect_gauge(
+        instances, names, MEMORY_USAGE_METRIC, period)
     return telemetry
 
 def collect_cpu(instances, names, period):
@@ -407,82 +428,41 @@ def collect_cpu(instances, names, period):
         cores = [(timestamp, max(value, 0.0) / (granularity * 1e9))
                  for timestamp, value in points]
         series.append(bucket_series(cores, period))
-    # No metric at all reads differently from a metric with no measures
-    # in the period, so say which it was.
-    return {'metric': f'{CPU_METRIC} {CPU_AGGREGATION}' if collected else None,
+    return {'metric': f'{CPU_METRIC} {CPU_AGGREGATION}',
             'unit': 'cores',
+            'collected': collected,
             'reporting': reporting,
             'values': sum_series(series)}
 
-def collect_vcpus(instances, names, period):
+def collect_gauge(instances, names, metric, period):
     """
-    The vcpus the project had allocated over the period, summed over
-    its instances. This is the ceiling drawn over the cpu chart, so it
-    is collected even though nothing else reports it on its own.
+    The project's total of one gauge metric over the period, summed
+    over its instances.
     """
+    unit, scale = GAUGE_METRICS[metric]
     series = []
     reporting = 0
     collected = 0
     for region, instance in instances:
-        if VCPUS_METRIC not in names[instance.id]:
+        if metric not in names[instance.id]:
+            logger.debug(f'=> no {metric} metric for {instance.name}')
             continue
         collected += 1
-        _granularity, points = get_series(region, instance.id, VCPUS_METRIC,
-                                          VCPUS_AGGREGATION, period)
-        if not points:
-            continue
-        reporting += 1
-        series.append(bucket_series(points, period))
-    return {'metric': VCPUS_METRIC if collected else None,
-            'unit': 'vcpus',
-            'reporting': reporting,
-            'values': sum_series(series)}
-
-def collect_memory(instances, names, period):
-    """
-    The memory use of the project over the period, in GiB. The metric
-    is chosen once for the whole project rather than per instance, so
-    that the total is not a mix of what guests use and what their
-    flavors allocated.
-    """
-    metric = choose_memory_metric(names)
-    if not metric:
-        return {'metric': None, 'unit': 'GiB', 'reporting': 0, 'values': []}
-    series = []
-    reporting = 0
-    for region, instance in instances:
-        if metric not in names[instance.id]:
-            continue
         _granularity, points = get_series(region, instance.id, metric,
-                                          MEMORY_AGGREGATION, period)
+                                          GAUGE_AGGREGATION, period)
         if not points:
             continue
         reporting += 1
-        series.append(bucket_series([(timestamp, value / 1024.0)
+        series.append(bucket_series([(timestamp, value * scale)
                                      for timestamp, value in points], period))
+    # 'collected' is how many instances have the metric at all, which
+    # reads differently from 'reporting', how many had measures in the
+    # period.
     return {'metric': metric,
-            'unit': 'GiB',
+            'unit': unit,
+            'collected': collected,
             'reporting': reporting,
             'values': sum_series(series)}
-
-def choose_memory_metric(names):
-    """
-    Pick one memory metric for the whole project: the most meaningful
-    one that every instance reports, or failing that the most
-    meaningful one any of them reports. Not every instance collects
-    'memory.usage', since that needs the guest to report back, so
-    without this the project total could silently add used memory on
-    some instances to allocated memory on others.
-    """
-    present = list(names.values())
-    for metric in MEMORY_METRICS:
-        if present and all(metric in metrics for metrics in present):
-            return metric
-    for metric in MEMORY_METRICS:
-        if any(metric in metrics for metrics in present):
-            logger.debug(f'=> {metric} is missing on some instances')
-            return metric
-    return None
 
 def instance_metric_names(region, instance):
     """
@@ -676,7 +656,7 @@ def output_telemetry(telemetry):
         console.print(Text('  the project runs no instances', style='dim'))
         return
     output_chart('CPU', telemetry, 'cpu', 'cyan')
-    output_chart('Memory', telemetry, 'memory', 'magenta')
+    output_chart('Memory', telemetry, 'memory_resident', 'magenta')
 
 def output_chart(title, telemetry, key, style):
     """
@@ -685,22 +665,24 @@ def output_chart(title, telemetry, key, style):
     than drawn as zero, so a gap in the data does not look like an idle
     project.
 
-    The cpu chart is drawn under a ceiling of the vcpus the project had
-    allocated, and is then scaled to that ceiling rather than to its
-    own peak, so that the height of a column is the share of the
-    project's cpu that was busy.
+    A chart with a ceiling - the vcpus or the memory the project had
+    allocated - is drawn under it and scaled to it rather than to its
+    own peak, so that the height of a column is the share of what the
+    project had that was in use.
     """
     console.print()
     series = telemetry.get(key) or {}
     values = series.get('values') or []
     present = [value for value in values if value is not None]
-    if not series.get('metric'):
-        console.print(Text(f'{title}: no metric is collected for the '
-                           "project's instances", style='dim'))
+    if not series.get('collected'):
+        output_no_chart(title, telemetry, key,
+                        f"{series.get('metric', key)} is not collected on "
+                        "any of the project's instances")
         return
     if not present:
-        console.print(Text(f"{title}: gnocchi has no {series['metric']} "
-                           'measures in this period', style='dim'))
+        output_no_chart(title, telemetry, key,
+                        f"gnocchi has no {series['metric']} measures in "
+                        'this period')
         return
 
     peak = max(present)
@@ -713,7 +695,9 @@ def output_chart(title, telemetry, key, style):
     subject = (f"project total in {unit}, from {series['metric']} on "
                f"{series['reporting']} of {telemetry['instances']} instances")
     head.append(subject, style='dim')
-    legend = f"  {CHART_CEILING * 3} {telemetry['vcpus']['metric']} allocated" \
+    ceiling_metric = (telemetry.get(CHART_CEILINGS.get(key))
+                      or {}).get('metric')
+    legend = f'  {CHART_CEILING * 3} {ceiling_metric} allocated' \
         if ceiling else ''
     # Only if it fits: the legend wrapping onto a line of its own reads
     # worse than leaving it out, since the ceiling is drawn in its own
@@ -738,29 +722,26 @@ def output_chart(title, telemetry, key, style):
                        style='dim'))
 
     average = sum(present) / len(present)
-    reference_label, reference = chart_reference(telemetry, key)
     summary = (f'min {format_value(min(present))}   '
                f'avg {format_value(average)}   '
                f'max {format_value(peak)} {unit}')
-    if reference > 0:
-        # Only if it fits: a wrapped summary line reads worse than one
-        # without the proportion, which the chart already implies.
-        extra = (f'   ·   avg {average / reference * 100:.0f}% of '
-                 f'{format_value(reference)} {reference_label}')
-        if gutter + 2 + len(summary) + len(extra) <= console.width:
-            summary += extra
+    for clause in chart_clauses(telemetry, key, average):
+        # Only while they fit: a wrapped summary line reads worse than
+        # one without a note the chart already implies. Stop at the
+        # first that does not, rather than reordering them.
+        extra = f'   ·   {clause}'
+        if gutter + 2 + len(summary) + len(extra) > console.width:
+            break
+        summary += extra
     console.print(Text(' ' * (gutter + 2) + summary, style='dim'))
 
 def ceiling_values(telemetry, key):
     """
     The series to draw as a ceiling over this chart, or an empty list
-    for a chart that has none. Only cpu has one: the vcpus the project
-    had allocated.
+    for a chart that has none.
     """
-    if key != 'cpu':
-        return []
-    ceiling = telemetry.get('vcpus') or {}
-    if not ceiling.get('metric'):
+    ceiling = telemetry.get(CHART_CEILINGS.get(key)) or {}
+    if not ceiling.get('collected'):
         return []
     values = ceiling.get('values') or []
     return values if any(value is not None for value in values) else []
@@ -769,7 +750,7 @@ def ceiling_cells(ceiling, top):
     """
     Which columns of each chart row hold the ceiling, top row first.
     The ceiling is marked in the row its value falls in, so it sits
-    just above a column that fills the whole of the project's cpu.
+    just above a column that fills everything the project had.
     """
     rows = [set() for _ in range(CHART_HEIGHT)]
     if not ceiling or top <= 0:
@@ -786,8 +767,8 @@ def chart_line(line, marks, style):
     """
     Style one row of a chart: the bars in the metric's own colour, and
     the ceiling drawn into the cells of this row that no bar reaches.
-    A bar that has grown past the ceiling keeps the cell, since that is
-    the project using everything it has.
+    A bar that has grown up to the ceiling keeps the cell, since that
+    is the project using everything it has.
     """
     text = Text()
     for column, char in enumerate(line):
@@ -797,20 +778,67 @@ def chart_line(line, marks, style):
             text.append(char, style=style)
     return text
 
+def output_no_chart(title, telemetry, key, reason):
+    """
+    Say why a chart was not drawn, and still report whatever the
+    summary would have added, so that a missing metric does not hide a
+    figure the report does have.
+    """
+    console.print(Text(f'{title}: {reason}', style='dim'))
+    for clause in chart_clauses(telemetry, key, None):
+        console.print(Text(f'  {clause}', style='dim'))
+
 def chart_reference(telemetry, key):
     """
-    What the project had allocated for this metric, to put the measured
-    use in proportion. The cpu ceiling is a series, so its mean covers
-    the whole period; memory falls back to the flavors of the instances
-    running now.
+    What the project had allocated for this chart, to put the measured
+    use in proportion. A ceiling series covers the whole period, so its
+    mean is preferred over the flavors of the instances running now,
+    which is only a snapshot of what the project holds today.
     """
     if key == 'cpu':
-        ceiling = [value for value in ceiling_values(telemetry, key)
-                   if value is not None]
-        if ceiling:
-            return 'allocated vcpus', sum(ceiling) / len(ceiling)
-        return 'allocated vcpus', float(telemetry['allocated_vcpus'])
-    return 'allocated GiB', telemetry['allocated_memory_mib'] / 1024.0
+        label, snapshot = ('allocated vcpus',
+                           float(telemetry['allocated_vcpus']))
+    else:
+        label, snapshot = ('allocated GiB',
+                           telemetry['allocated_memory_mib'] / 1024.0)
+    ceiling = [value for value in ceiling_values(telemetry, key)
+               if value is not None]
+    if ceiling:
+        return label, sum(ceiling) / len(ceiling)
+    return label, snapshot
+
+def chart_clauses(telemetry, key, average):
+    """
+    The notes added to a chart's summary line, in the order they are
+    worth keeping: how much of what the project had allocated was in
+    use, and, for memory, what the guests themselves report using.
+
+    The guest figure has no line of its own because it measures
+    something else - memory in use as seen from inside the instance,
+    where the chart shows what the hypervisor has committed to it - and
+    because a third series inside the bars could not be drawn with
+    these glyphs anyway.
+    """
+    clauses = []
+    label, reference = chart_reference(telemetry, key)
+    if reference > 0 and average is not None:
+        clauses.append(f'avg {average / reference * 100:.0f}% of '
+                       f'{format_value(reference)} {label}')
+    if key == 'memory_resident':
+        guest = telemetry.get('memory_usage') or {}
+        values = [value for value in (guest.get('values') or [])
+                  if value is not None]
+        if values:
+            clause = (f'guests report avg '
+                      f"{format_value(sum(values) / len(values))} "
+                      f"{guest['unit']} in use")
+            # The guest figure is a total over fewer instances than the
+            # chart whenever one of them does not collect it, so say so
+            # rather than inviting a comparison of unequal totals.
+            if guest['reporting'] < telemetry['instances']:
+                clause += f" ({guest['reporting']} of {telemetry['instances']})"
+            clauses.append(clause)
+    return clauses
 
 def chart_rows(columns, peak):
     """
