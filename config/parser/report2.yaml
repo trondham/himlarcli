@@ -49,3 +49,10 @@ opt_args:
     'action':   'store_const'
     'const':    true
     'default':  false
+  '--pdf':
+    'sub':      ['project']
+    'dest':     'pdf'
+    'metavar':  '<file>'
+    'help':     'write the report to a pdf file instead of printing it.
+                 Needs the pango system library and a font package, see
+                 README'

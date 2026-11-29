@@ -25,6 +25,8 @@ configparser
 tweepy
 slack_sdk
 jinja2
+# report2.py --pdf; needs the pango system library and a font package
+weasyprint
 tabulate
 # needed for python-foreman
 dulwich==0.19.16

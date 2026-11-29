@@ -230,6 +230,41 @@ CHART_BLOCKS = ' ▁▂▃▄▅▆▇█'
 CHART_CEILING = '┄'
 CEILING_STYLE = 'yellow'
 
+# PDF output. The template lives beside the parser config rather than
+# in this file, so that the layout can be changed without touching
+# python.
+PDF_TEMPLATE = 'config/templates/report2.html.j2'
+
+# Page geometry of a plot, in the svg's own user units. The svg is
+# scaled to the column by css, so these only set the aspect ratio and
+# how fine the line is relative to it.
+PLOT_WIDTH = 720
+PLOT_HEIGHT = 150
+
+# Print colours for the chart series. The terminal styles are rich
+# names chosen for a dark background, which do not transfer to paper.
+PLOT_COLOURS = {'cyan': '#0b7285',
+                'magenta': '#862e9c',
+                'green': '#2b8a3e',
+                'blue': '#1864ab'}
+CEILING_COLOUR = '#e8a33d'
+
+# How a column is set in the pdf. A column not named here wraps on word
+# boundaries, which is what a name, an owner or an image wants. 'id'
+# may break anywhere, since a uuid offers nowhere to break; the rest
+# are short values that read wrong when split over two lines.
+PDF_COLUMN_CLASS = {'id': 'id',
+                    'size': 'nowrap', 'status': 'nowrap',
+                    'region': 'nowrap', 'flavor': 'nowrap',
+                    'type': 'nowrap', 'created': 'nowrap',
+                    'ipv4': 'nowrap', 'ipv6': 'nowrap'}
+
+# Above this many columns a table is given landscape pages of its own.
+# The instance table is nine columns wide with a uuid among them, and
+# squeezing that into portrait costs more in hyphenation than a change
+# of orientation costs the reader.
+PDF_WIDE_COLUMNS = 7
+
 # How far above the measured peak a ceiling may be and still be drawn,
 # and have the chart scaled to it. A project using 2 of its 40
 # allocated vcpus is the common case, and scaling that to the ceiling
@@ -277,6 +312,9 @@ def action_project():
     if not project:
         himutils.fatal(f'no project found with name {options.project}')
     report = collect_project(project, groups)
+    if options.pdf:
+        output_pdf(report, options.pdf)
+        return
     if options.format == 'json':
         print(json.dumps(report, indent=2))
         return
@@ -1168,6 +1206,219 @@ def format_count(count):
         return str(count)
     return ', '.join(f'{value} ({region})'
                      for region, value in sorted(count.items()))
+
+#---------------------------------------------------------------------
+# PDF output
+#
+# The same report dict the terminal output and --format json read, laid
+# out as html and rendered by weasyprint. The scale, the ceiling and
+# the summary clauses come from the functions the terminal charts use,
+# so the two renderings cannot drift apart in what they claim.
+#---------------------------------------------------------------------
+def output_pdf(report, path):
+    """
+    Write the report to a pdf file.
+
+    The template is given a view model rather than the raw report: the
+    charts are already svg, and every figure is already a string, so
+    that the template only places things and no arithmetic happens in
+    jinja. weasyprint and jinja2 are imported here rather than at the
+    top of the script because a run that does not ask for a pdf should
+    not pay for loading them, and because weasyprint is the one import
+    this script has that can be missing on a host that never makes a
+    pdf.
+    """
+    try:
+        from jinja2 import Environment, FileSystemLoader, select_autoescape
+        from weasyprint import HTML
+    except ImportError as exc:
+        himutils.fatal(f'--pdf needs weasyprint, which needs the pango '
+                       f'system library and a font package: {exc}. '
+                       'See the README.')
+
+    env = Environment(loader=FileSystemLoader(himutils.get_abs_path('.')),
+                      autoescape=select_autoescape(['html', 'j2']),
+                      trim_blocks=True, lstrip_blocks=True)
+    template = env.get_template(PDF_TEMPLATE)
+    html = template.render(
+        metadata=report['metadata'],
+        fields=pdf_metadata(report['metadata']),
+        users=pdf_users(report),
+        counts=pdf_counts(report),
+        tables=pdf_tables(report),
+        telemetry=report.get('telemetry'),
+        charts=pdf_charts(report.get('telemetry') or {}),
+        generated=fmt_time(datetime.now(timezone.utc)))
+    # base_url lets the template reach a logo or a stylesheet by a path
+    # relative to the repo, and weasyprint refuses to guess one.
+    try:
+        HTML(string=html, base_url=himutils.get_abs_path('.')).write_pdf(path)
+    except OSError as exc:
+        himutils.fatal(f'could not write {path}: {exc}')
+    console.print(f'wrote {path}')
+
+def pdf_metadata(metadata):
+    """The metadata block, as (label, value) in the printed order."""
+    accesses = metadata['accesses']
+    fields = [('ID', metadata['id']),
+              ('Admin', metadata['admin']),
+              ('Contact', metadata['contact']),
+              ('Type', metadata['type']),
+              ('Organization', metadata['org']),
+              ('Created', metadata['created']),
+              ('Enddate', metadata['enddate']),
+              ('Accesses', ' '.join(accesses) if accesses else '(none)')]
+    if not metadata['enabled']:
+        fields.append(('Status', 'disabled'))
+    return fields
+
+def pdf_users(report):
+    """
+    The users by role, in ROLE_LABELS order, with any role keystone has
+    that this script does not know about kept at the end rather than
+    quietly dropped - the same rule output_metadata() follows.
+    """
+    labels = dict(ROLE_LABELS)
+    known = [role for role, _label in ROLE_LABELS]
+    order = known + [role for role in report['users'] if role not in known]
+    return [(labels.get(role, role.capitalize()), report['users'][role])
+            for role in order if role in report['users']]
+
+def pdf_counts(report):
+    """The resource counts, or nothing when the resources are listed."""
+    counts = report.get('counts') or {}
+    return [(key.capitalize(), format_count(counts[key]))
+            for key in ('zones', 'volumes', 'images', 'instances')
+            if key in counts]
+
+def pdf_tables(report):
+    """
+    The resource tables that the report holds, as one dict per table.
+    A table the project has no rows for is left out, so that a project
+    with no volumes does not get an empty heading.
+    """
+    tables = []
+    for title, key, columns in (('DNS zones', 'zones', ZONE_COLUMNS),
+                                ('Volumes', 'volumes', VOLUME_COLUMNS),
+                                ('Images', 'images', IMAGE_COLUMNS),
+                                ('Instances', 'instances', INSTANCE_COLUMNS)):
+        rows = report.get(key)
+        if not rows:
+            continue
+        tables.append({
+            'title': title,
+            'wide': len(columns) >= PDF_WIDE_COLUMNS,
+            'columns': [{'label': name.capitalize(),
+                         'class': f'{justify} '
+                                  f'{PDF_COLUMN_CLASS.get(name, "")}'.strip()}
+                        for name, justify in columns],
+            'rows': [[row.get(name, '') for name, _j in columns]
+                     for row in rows]})
+    return tables
+
+def pdf_charts(telemetry):
+    """
+    One entry per chart, with the plot already drawn and every figure
+    already formatted.
+
+    The scale, the ceiling and the summary clauses come from the same
+    functions the terminal charts use, so the two renderings cannot
+    drift apart in what they claim.
+    """
+    charts = []
+    for group, specs in TELEMETRY_CHARTS:
+        if group not in (telemetry.get('groups') or []):
+            continue
+        scale = chart_scale(telemetry, specs)
+        for title, key, style in specs:
+            series = telemetry.get(key) or {}
+            if not series.get('collected'):
+                charts.append({'title': title, 'empty': 'no measures',
+                               'metric': series.get('metric', key)})
+                continue
+            # Scaled before anything is computed from them, so that
+            # every figure on the chart is in the unit on its axis.
+            # output_chart() divides in the same place.
+            values = [value / scale['divisor']
+                      for value in (series.get('values') or [])
+                      if value is not None]
+            average = sum(values) / len(values) if values else None
+            charts.append({
+                'title': title,
+                'metric': series['metric'],
+                'svg': plot_svg(telemetry, key, scale, style),
+                'unit': scale['unit'],
+                'top': format_value(scale['top']),
+                'low': format_value(min(values)) if values else 'n/a',
+                'average': format_value(average) if values else 'n/a',
+                'peak': format_value(max(values)) if values else 'n/a',
+                'reporting': f"{series['reporting']} of "
+                             f"{telemetry['instances']} instances",
+                'clauses': chart_clauses(telemetry, key, average)})
+    return charts
+
+def plot_svg(telemetry, key, scale, style):
+    """
+    Draw one series, and its ceiling if it has one, as an svg.
+
+    A gap in the data breaks the line rather than being drawn as zero,
+    which is why each run of consecutive measures becomes a path of its
+    own. The svg carries no text: the axis labels are html around it,
+    so that they are typeset with the rest of the document.
+    """
+    series = telemetry.get(key) or {}
+    values = series.get('values') or []
+    top = scale['top'] or 1.0
+    divisor = scale['divisor']
+
+    def point(index, value):
+        count = max(len(values) - 1, 1)
+        x = index / count * PLOT_WIDTH
+        y = PLOT_HEIGHT - min(value / divisor / top, 1.0) * PLOT_HEIGHT
+        return f'{x:.1f},{y:.1f}'
+
+    colour = PLOT_COLOURS.get(style, '#333333')
+    parts = [f'<svg viewBox="0 0 {PLOT_WIDTH} {PLOT_HEIGHT}" '
+             f'preserveAspectRatio="none" class="plot">']
+    for run in runs_of(values):
+        points = ' '.join(point(index, value) for index, value in run)
+        first_x = point(run[0][0], 0.0).split(',')[0]
+        last_x = point(run[-1][0], 0.0).split(',')[0]
+        parts.append(f'<polygon points="{first_x},{PLOT_HEIGHT} {points} '
+                     f'{last_x},{PLOT_HEIGHT}" fill="{colour}" '
+                     f'fill-opacity="0.18"/>')
+        parts.append(f'<polyline points="{points}" fill="none" '
+                     f'stroke="{colour}" stroke-width="2"/>')
+    # The ceiling is skipped where it is off the top of the axis, which
+    # is what the terminal chart does rather than pinning it to the top
+    # row and implying the use had reached it.
+    ceiling = [value if value is None or value / divisor <= top else None
+               for value in ceiling_values(telemetry, key)]
+    for run in runs_of(ceiling):
+        points = ' '.join(point(index, value) for index, value in run)
+        parts.append(f'<polyline points="{points}" fill="none" '
+                     f'stroke="{CEILING_COLOUR}" stroke-width="1.5" '
+                     f'stroke-dasharray="6 4"/>')
+    parts.append('</svg>')
+    return ''.join(parts)
+
+def runs_of(values):
+    """
+    Split a series into runs of consecutive measures, as lists of
+    (index, value), dropping the gaps between them.
+    """
+    runs = []
+    run = []
+    for index, value in enumerate(values):
+        if value is None:
+            if len(run) > 1:
+                runs.append(run)
+            run = []
+        else:
+            run.append((index, value))
+    if len(run) > 1:
+        runs.append(run)
+    return runs
 
 #---------------------------------------------------------------------
 # Helper functions
