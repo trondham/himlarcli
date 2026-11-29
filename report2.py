@@ -112,6 +112,13 @@ TELEMETRY_BUCKETS = 120
 CPU_METRIC = 'cpu'
 CPU_AGGREGATION = 'rate:mean'
 
+# 'vcpus' is the number of vcpus an instance's flavor gives it, sampled
+# over time, so summed over the project's instances it is the ceiling
+# its cpu use can reach - and unlike the flavors of the instances
+# running now, it follows instances created and deleted in the period.
+VCPUS_METRIC = 'vcpus'
+VCPUS_AGGREGATION = 'mean'
+
 # Memory in order of preference: what the guest reports using, what is
 # resident on the hypervisor, and - only if neither is collected - what
 # the flavor allocated. All three are in MiB.
@@ -123,6 +130,11 @@ MEMORY_AGGREGATION = 'mean'
 CHART_HEIGHT = 8
 CHART_MAX_WIDTH = 120
 CHART_BLOCKS = ' ▁▂▃▄▅▆▇█'
+
+# Glyph and style for a reference line drawn over a chart, such as the
+# vcpus the project has allocated above its cpu use.
+CHART_CEILING = '┄'
+CEILING_STYLE = 'yellow'
 
 def make_console():
     """
@@ -366,6 +378,7 @@ def collect_telemetry(project, period):
     names = {instance.id: instance_metric_names(region, instance)
              for region, instance in instances}
     telemetry['cpu'] = collect_cpu(instances, names, period)
+    telemetry['vcpus'] = collect_vcpus(instances, names, period)
     telemetry['memory'] = collect_memory(instances, names, period)
     return telemetry
 
@@ -398,6 +411,30 @@ def collect_cpu(instances, names, period):
     # in the period, so say which it was.
     return {'metric': f'{CPU_METRIC} {CPU_AGGREGATION}' if collected else None,
             'unit': 'cores',
+            'reporting': reporting,
+            'values': sum_series(series)}
+
+def collect_vcpus(instances, names, period):
+    """
+    The vcpus the project had allocated over the period, summed over
+    its instances. This is the ceiling drawn over the cpu chart, so it
+    is collected even though nothing else reports it on its own.
+    """
+    series = []
+    reporting = 0
+    collected = 0
+    for region, instance in instances:
+        if VCPUS_METRIC not in names[instance.id]:
+            continue
+        collected += 1
+        _granularity, points = get_series(region, instance.id, VCPUS_METRIC,
+                                          VCPUS_AGGREGATION, period)
+        if not points:
+            continue
+        reporting += 1
+        series.append(bucket_series(points, period))
+    return {'metric': VCPUS_METRIC if collected else None,
+            'unit': 'vcpus',
             'reporting': reporting,
             'values': sum_series(series)}
 
@@ -644,9 +681,14 @@ def output_telemetry(telemetry):
 def output_chart(title, telemetry, key, style):
     """
     Draw one metric as a column chart of block glyphs, one column per
-    time bucket, scaled to the peak of the series. A bucket where
-    nothing reported is left blank rather than drawn as zero, so a gap
-    in the data does not look like an idle project.
+    time bucket. A bucket where nothing reported is left blank rather
+    than drawn as zero, so a gap in the data does not look like an idle
+    project.
+
+    The cpu chart is drawn under a ceiling of the vcpus the project had
+    allocated, and is then scaled to that ceiling rather than to its
+    own peak, so that the height of a column is the share of the
+    project's cpu that was busy.
     """
     console.print()
     series = telemetry.get(key) or {}
@@ -663,20 +705,31 @@ def output_chart(title, telemetry, key, style):
 
     peak = max(present)
     unit = series['unit']
+    width = chart_width()
+    ceiling = resample(ceiling_values(telemetry, key), width)
+    top = max([peak] + [value for value in ceiling if value is not None])
+
     head = Text(f'{title}  ', style=f'bold {style}')
-    head.append(f"project total in {unit}, from {series['metric']} on "
-                f"{series['reporting']} of {telemetry['instances']} instances",
-                style='dim')
+    subject = (f"project total in {unit}, from {series['metric']} on "
+               f"{series['reporting']} of {telemetry['instances']} instances")
+    head.append(subject, style='dim')
+    legend = f"  {CHART_CEILING * 3} {telemetry['vcpus']['metric']} allocated" \
+        if ceiling else ''
+    # Only if it fits: the legend wrapping onto a line of its own reads
+    # worse than leaving it out, since the ceiling is drawn in its own
+    # colour anyway.
+    if legend and len(title) + 2 + len(subject) + len(legend) <= console.width:
+        head.append(legend, style=CEILING_STYLE)
     console.print(head)
 
-    width = chart_width()
     columns = resample(values, width)
-    labels = [format_value(peak), format_value(0)]
+    labels = [format_value(top), format_value(0)]
     gutter = max(len(label) for label in labels)
-    for row, line in enumerate(chart_rows(columns, peak)):
+    marks = ceiling_cells(ceiling, top)
+    for row, line in enumerate(chart_rows(columns, top)):
         label = labels[0] if row == 0 else ''
         console.print(Text(f'{label:>{gutter}} ┤', style='dim')
-                      + Text(line, style=style))
+                      + chart_line(line, marks[row], style))
     console.print(Text(f'{labels[1]:>{gutter}} ┼' + '─' * width,
                        style='dim'))
     console.print(Text(' ' * (gutter + 2)
@@ -698,13 +751,64 @@ def output_chart(title, telemetry, key, style):
             summary += extra
     console.print(Text(' ' * (gutter + 2) + summary, style='dim'))
 
+def ceiling_values(telemetry, key):
+    """
+    The series to draw as a ceiling over this chart, or an empty list
+    for a chart that has none. Only cpu has one: the vcpus the project
+    had allocated.
+    """
+    if key != 'cpu':
+        return []
+    ceiling = telemetry.get('vcpus') or {}
+    if not ceiling.get('metric'):
+        return []
+    values = ceiling.get('values') or []
+    return values if any(value is not None for value in values) else []
+
+def ceiling_cells(ceiling, top):
+    """
+    Which columns of each chart row hold the ceiling, top row first.
+    The ceiling is marked in the row its value falls in, so it sits
+    just above a column that fills the whole of the project's cpu.
+    """
+    rows = [set() for _ in range(CHART_HEIGHT)]
+    if not ceiling or top <= 0:
+        return rows
+    scale = (CHART_HEIGHT * 8) / top
+    for column, value in enumerate(ceiling):
+        if value is None or value <= 0:
+            continue
+        eighths = min(CHART_HEIGHT * 8, max(1, round(value * scale)))
+        rows[CHART_HEIGHT - 1 - (eighths - 1) // 8].add(column)
+    return rows
+
+def chart_line(line, marks, style):
+    """
+    Style one row of a chart: the bars in the metric's own colour, and
+    the ceiling drawn into the cells of this row that no bar reaches.
+    A bar that has grown past the ceiling keeps the cell, since that is
+    the project using everything it has.
+    """
+    text = Text()
+    for column, char in enumerate(line):
+        if char == CHART_BLOCKS[0] and column in marks:
+            text.append(CHART_CEILING, style=CEILING_STYLE)
+        else:
+            text.append(char, style=style)
+    return text
+
 def chart_reference(telemetry, key):
     """
-    What the project has allocated for this metric, to put the measured
-    use in proportion. Taken from the flavors of the running instances,
-    not from gnocchi.
+    What the project had allocated for this metric, to put the measured
+    use in proportion. The cpu ceiling is a series, so its mean covers
+    the whole period; memory falls back to the flavors of the instances
+    running now.
     """
     if key == 'cpu':
+        ceiling = [value for value in ceiling_values(telemetry, key)
+                   if value is not None]
+        if ceiling:
+            return 'allocated vcpus', sum(ceiling) / len(ceiling)
         return 'allocated vcpus', float(telemetry['allocated_vcpus'])
     return 'allocated GiB', telemetry['allocated_memory_mib'] / 1024.0
 
