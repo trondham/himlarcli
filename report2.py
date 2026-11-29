@@ -101,10 +101,15 @@ INSTANCE_COLUMNS = [('id', 'left'),
 # How many api requests to have in flight at once. The report spends
 # nearly all of its time waiting for answers rather than computing, so
 # the limit is how many answers the cloud is willing to produce in
-# parallel, not anything local. Nine metrics in three regions is 27
-# requests, and a handful at a time hides most of the latency without
-# putting a whole round of requests on one service at once.
-MAX_WORKERS = 8
+# parallel, not anything local.
+#
+# Telemetry is what reaches the limit: one request per metric and
+# region, so all nine metrics of one region go together, and the 27 of
+# three regions go in three rounds rather than four. Raising it further
+# only helps a site with several regions, and each of these requests
+# has gnocchi aggregate every resource of the project, so a round of
+# them is real work for one service.
+MAX_WORKERS = 12
 
 # Telemetry. The nrec-telemetry archive policy keeps 10 minute points
 # for 30 days, hourly points for a year and daily points for ten, and
