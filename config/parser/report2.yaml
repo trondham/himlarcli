@@ -1,0 +1,26 @@
+---
+desc:         'Reports for NREC. Use <action> -h for help on each action'
+actions:
+  'project':  'Show one project, its metadata and the resources it runs'
+opt_args:
+  'project':
+    'sub':      ['project']
+    'help':     'name of the project to report on'
+    'metavar':  '<project>'
+  '--domain':
+    'dest':     'domain'
+    'help':     'openstack domain to use'
+    'default':  'Dataporten'
+    'weight':   100
+  '--region':
+    'dest':     'region'
+    'help':     'only use this region'
+    'weight':   90
+  '--detail':
+    'sub':      ['project']
+    'dest':     'detail'
+    'help':     'list every zone, volume, image and instance, instead of
+                 reporting the resources as counts per region'
+    'action':   'store_const'
+    'const':    true
+    'default':  false
