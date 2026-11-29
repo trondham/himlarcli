@@ -3,9 +3,10 @@
 Reports for the NREC cloud.
 
 The 'project' action reports one project: its metadata, the users that
-hold a role in it, and the resources it is running. Without '--detail'
-the resources are reported as counts per region, with it every zone,
-volume, image and instance is listed in a table of its own.
+hold a role in it, and the resources it is running. Without
+'--verbose' the resources are reported as counts per region, with it
+every zone, volume, image and instance is listed in a table of its
+own.
 
 The human readable output is rendered with rich, and lives in the
 output functions below rather than in himlarcli, so that the library
@@ -129,7 +130,7 @@ def collect_project(project):
     """
     report = {'metadata': collect_metadata(project),
               'users': collect_users(project)}
-    if options.detail:
+    if options.verbose:
         report['zones'] = collect_zones(project)
         report['volumes'] = collect_volumes(project)
         report['images'] = collect_images(project)

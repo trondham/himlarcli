@@ -181,6 +181,8 @@ class Parser(object):
         - sub: add this arg only to this sub action
         - weight: used for positional aggregate. default weight 50
         - name: arg name. E.G. '-n'
+        - alias: extra name to accept for the same arg. E.G. '-v' for
+          '--verbose'. Shown first in the help, so use it for the short form
         - dest: variable name to store the result in
         - default: default value
         - help: help text
@@ -202,6 +204,11 @@ class Parser(object):
             if 'type' in arg:
                 # Use locate to find buildt-in types
                 arg['type'] = locate(arg['type'])
+            # argparse takes the option names as positional arguments,
+            # so an alias cannot stay among the keywords. Popped once
+            # for the arg, not per sub parser, since the loop below
+            # reuses the same dict.
+            alias = arg.pop('alias', None)
             # Find the parse to use (some, all, or default parser)
             parsers = dict()
             if 'sub' in arg: # one or more sub parsers
@@ -220,10 +227,11 @@ class Parser(object):
                     del arg['sub']
                 if 'weight' in arg:
                     del arg['weight']
-                self.__add_argument(parser=parser, name=name, **arg)
+                self.__add_argument(parser=parser, name=name, alias=alias,
+                                    **arg)
 
     @staticmethod
-    def __add_argument(parser, name, **kwargs):
+    def __add_argument(parser, name, alias=None, **kwargs):
         if 'dest' not in kwargs and '-' in name:
             print('missing dest in opt_args %s' % name)
             sys.exit(1)
@@ -235,7 +243,8 @@ class Parser(object):
         kwargs['help'] = kwargs['help'] if 'help' in kwargs else dest
         kwargs['metavar'] = kwargs['metavar'] if 'metavar' in kwargs else dest
         kwargs['const'] = True if kwargs['action'] == 'store_const' else None
+        names = [name] if not alias else [alias, name]
         try:
-            parser.add_argument(name, **kwargs)
+            parser.add_argument(*names, **kwargs)
         except TypeError as e:
             print(e)

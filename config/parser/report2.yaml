@@ -16,9 +16,10 @@ opt_args:
     'dest':     'region'
     'help':     'only use this region'
     'weight':   90
-  '--detail':
+  '--verbose':
     'sub':      ['project']
-    'dest':     'detail'
+    'alias':    '-v'
+    'dest':     'verbose'
     'help':     'list every zone, volume, image and instance, instead of
                  reporting the resources as counts per region'
     'action':   'store_const'
