@@ -108,8 +108,9 @@ TELEMETRY_DAYS = 30
 TELEMETRY_BUCKETS = 120
 
 # 'cpu' is cumulative cpu time in nanoseconds, so the rate aggregation
-# is what turns it into cpu time spent per interval, and dividing that
-# by the interval gives cores busy.
+# is what turns it into cpu time spent per collection interval, and
+# dividing that by the interval gives cores busy. See get_series() for
+# why the interval is not the granularity the points are read at.
 CPU_METRIC = 'cpu'
 CPU_AGGREGATION = 'rate:mean'
 
@@ -488,8 +489,8 @@ def collect_telemetry(project, period, groups):
 def collect_cpu(instances, names, period):
     """
     The cpu use of the project over the period, as cores busy. The rate
-    aggregation of 'cpu' is nanoseconds of cpu time per granularity
-    interval, so dividing by the interval gives cores.
+    aggregation of 'cpu' is nanoseconds of cpu time per collection
+    interval, so dividing by that interval gives cores.
     """
     series = []
     reporting = 0
@@ -499,15 +500,15 @@ def collect_cpu(instances, names, period):
             logger.debug(f'=> no {CPU_METRIC} metric for {instance.name}')
             continue
         collected += 1
-        granularity, points = get_series(region, instance.id, CPU_METRIC,
-                                         CPU_AGGREGATION, period)
+        interval, points = get_series(region, instance.id, CPU_METRIC,
+                                      CPU_AGGREGATION, period)
         if not points:
             continue
         reporting += 1
         # A rate is negative across a counter reset, which is what a
         # rebuilt or migrated instance looks like. Report that as idle
         # rather than letting it cancel out another instance.
-        cores = [(timestamp, max(value, 0.0) / (granularity * 1e9))
+        cores = [(timestamp, max(value, 0.0) / (interval * 1e9))
                  for timestamp, value in points]
         series.append(bucket_series(cores, period))
     return {'metric': f'{CPU_METRIC} {CPU_AGGREGATION}',
@@ -530,8 +531,8 @@ def collect_gauge(instances, names, metric, period):
             logger.debug(f'=> no {metric} metric for {instance.name}')
             continue
         collected += 1
-        _granularity, points = get_series(region, instance.id, metric,
-                                          GAUGE_AGGREGATION, period)
+        _interval, points = get_series(region, instance.id, metric,
+                                       GAUGE_AGGREGATION, period)
         if not points:
             continue
         reporting += 1
@@ -581,9 +582,9 @@ def collect_byte_rates(project, instances, period, groups):
                     if metric not in (resource.get('metrics') or {}):
                         continue
                     found[key] += 1
-                    granularity, points = get_series(region, resource['id'],
-                                                     metric, RATE_AGGREGATION,
-                                                     period)
+                    interval, points = get_series(region, resource['id'],
+                                                  metric, RATE_AGGREGATION,
+                                                  period)
                     if not points:
                         continue
                     owners[key].add(resource.get('instance_id'))
@@ -591,7 +592,7 @@ def collect_byte_rates(project, instances, period, groups):
                     # is what a device detached and reattached, or an
                     # instance rebuilt, looks like.
                     series[key].append(bucket_series(
-                        [(timestamp, max(value, 0.0) / granularity)
+                        [(timestamp, max(value, 0.0) / interval)
                          for timestamp, value in points], period))
     # 'collected' counts the disks or interfaces that have the metric,
     # where a gauge series counts instances; either way it says whether
@@ -642,14 +643,24 @@ def instance_metric_names(region, instance):
 
 def get_series(region, resource_id, metric, aggregation, period):
     """
-    Fetch one metric of one instance, as (granularity, [(timestamp,
+    Fetch one metric of one instance, as (interval, [(timestamp,
     value)]).
 
     Gnocchi answers with every granularity its archive policy keeps,
     mixed together - 10 minutes, an hour and a day for nrec-telemetry -
-    so one of them is picked: the coarsest that still holds a point per
-    chart bucket. That keeps the response small without losing any
-    resolution the report would have shown.
+    so one of them is picked for the points: the coarsest that still
+    holds a point per chart bucket. That keeps the response small
+    without losing any resolution the report would have shown.
+
+    'interval' is the finest granularity the policy keeps, which is
+    what a rate has to be divided by, and not the granularity the
+    points were read at. Gnocchi builds 'rate:mean' by differencing the
+    samples as they arrive and then averaging those differences into
+    each bucket, so a rate is the mean change per collection interval
+    however coarsely it is read: the same number at ten minutes and at
+    an hour, not six times larger. Measured on a real instance, six
+    consecutive 600s points of 3.87e9 come back as a single 3600s point
+    of 3.873e9 - their mean, not their sum.
     """
     start, end = period
     client = gnocchi_client(region).get_client()
@@ -668,10 +679,10 @@ def get_series(region, resource_id, metric, aggregation, period):
         by_granularity.setdefault(granularity, []).append((timestamp, value))
     if not by_granularity:
         return None, []
+    finest = min(by_granularity)
     for granularity in sorted(by_granularity, reverse=True):
         if len(by_granularity[granularity]) >= TELEMETRY_BUCKETS:
-            return granularity, by_granularity[granularity]
-    finest = min(by_granularity)
+            return finest, by_granularity[granularity]
     return finest, by_granularity[finest]
 
 def bucket_series(points, period):
