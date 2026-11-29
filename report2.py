@@ -6,8 +6,9 @@ The 'project' action reports one project: its metadata, the users that
 hold a role in it, and the resources it is running. Without
 '--verbose' the resources are reported as counts per region, with it
 every zone, volume, image and instance is listed in a table of its
-own. '--telemetry' adds the project's aggregated cpu and memory use
-over a time period, drawn as charts.
+own. '--telemetry' adds the project's aggregated cpu, memory, disk and
+network use over a time period, drawn as charts, and can be limited to
+some of those.
 
 The human readable output is rendered with rich, and lives in the
 output functions below rather than in himlarcli, so that the library
@@ -146,11 +147,13 @@ GAUGE_METRICS = {VCPUS_METRIC: ('vcpus', 1.0),
 DISK_RESOURCE_TYPE = 'instance_disk'
 NETWORK_RESOURCE_TYPE = 'instance_network_interface'
 RATE_AGGREGATION = 'rate:mean'
-BYTE_METRICS = {'disk_read': (DISK_RESOURCE_TYPE, 'disk.device.read.bytes'),
-                'disk_write': (DISK_RESOURCE_TYPE, 'disk.device.write.bytes'),
-                'network_in': (NETWORK_RESOURCE_TYPE, 'network.incoming.bytes'),
-                'network_out': (NETWORK_RESOURCE_TYPE,
-                                'network.outgoing.bytes')}
+BYTE_METRICS = {
+    'disk_read': ('disk', DISK_RESOURCE_TYPE, 'disk.device.read.bytes'),
+    'disk_write': ('disk', DISK_RESOURCE_TYPE, 'disk.device.write.bytes'),
+    'network_in': ('network', NETWORK_RESOURCE_TYPE,
+                   'network.incoming.bytes'),
+    'network_out': ('network', NETWORK_RESOURCE_TYPE,
+                    'network.outgoing.bytes')}
 
 # Byte rates are collected in B/s and converted when drawn, since which
 # unit reads well depends on how busy the project is. Largest first.
@@ -167,16 +170,19 @@ CHART_SNAPSHOTS = {'cpu': ('allocated vcpus', 'allocated_vcpus', 1.0),
                    'memory_resident': ('allocated GiB',
                                        'allocated_memory_mib', 1 / 1024)}
 
-# The charts the telemetry draws, in order, as groups of
-# (title, series, style). The charts of a group share a y axis and a
-# unit, so that the two directions of the same traffic can be compared
-# by eye instead of each being scaled to its own peak.
-TELEMETRY_CHARTS = ((('CPU', 'cpu', 'cyan'),),
-                    (('Memory', 'memory_resident', 'magenta'),),
-                    (('Disk read', 'disk_read', 'green'),
-                     ('Disk write', 'disk_write', 'green')),
-                    (('Network in', 'network_in', 'blue'),
-                     ('Network out', 'network_out', 'blue')))
+# The charts the telemetry draws, in order, as group name -> charts of
+# (title, series, style). The group names are what --telemetry takes,
+# and the charts of a group share a y axis and a unit, so that the two
+# directions of the same traffic can be compared by eye instead of each
+# being scaled to its own peak.
+TELEMETRY_CHARTS = (
+    ('cpu', (('CPU', 'cpu', 'cyan'),)),
+    ('memory', (('Memory', 'memory_resident', 'magenta'),)),
+    ('disk', (('Disk read', 'disk_read', 'green'),
+              ('Disk write', 'disk_write', 'green'))),
+    ('network', (('Network in', 'network_in', 'blue'),
+                 ('Network out', 'network_out', 'blue'))))
+TELEMETRY_GROUPS = tuple(name for name, _charts in TELEMETRY_CHARTS)
 
 # Chart geometry. The columns are drawn with the eighth-height block
 # glyphs, so a row is worth eight steps of resolution.
@@ -217,13 +223,16 @@ def action_project():
     if options.format == 'csv':
         himutils.fatal('csv cannot represent a nested project report, '
                        'use --format json')
-    if (options.start or options.end) and not options.telemetry:
+    if (options.start or options.end) and options.telemetry is None:
         himutils.fatal('--start and --end set the telemetry period, '
                        'add --telemetry to report it')
+    # Before the project lookup, so that a misspelled group fails at
+    # once rather than after the first round of api calls.
+    groups = telemetry_groups() if options.telemetry is not None else []
     project = kc.get_project_by_name(project_name=options.project)
     if not project:
         himutils.fatal(f'no project found with name {options.project}')
-    report = collect_project(project)
+    report = collect_project(project, groups)
     if options.format == 'json':
         print(json.dumps(report, indent=2))
         return
@@ -232,7 +241,7 @@ def action_project():
 #---------------------------------------------------------------------
 # Data collection
 #---------------------------------------------------------------------
-def collect_project(project):
+def collect_project(project, groups):
     """
     Collect everything the report shows for one project, as plain
     dicts and lists. Nothing here prints, so the same structure feeds
@@ -247,8 +256,9 @@ def collect_project(project):
         report['instances'] = collect_instances(project)
     else:
         report['counts'] = collect_counts(project)
-    if options.telemetry:
-        report['telemetry'] = collect_telemetry(project, telemetry_period())
+    if groups:
+        report['telemetry'] = collect_telemetry(project, telemetry_period(),
+                                                groups)
     return report
 
 def collect_metadata(project):
@@ -403,7 +413,32 @@ def telemetry_period():
                        f'and ends at {fmt_time(end)}, which is not a period')
     return start, end
 
-def collect_telemetry(project, period):
+def telemetry_groups():
+    """
+    Which chart groups --telemetry asks for. Given no list, or 'all',
+    it is every group. The groups come back in the order they are
+    drawn, so that '-t network,cpu' still reports cpu first.
+    """
+    value = options.telemetry
+    if value in (None, 'all'):
+        return list(TELEMETRY_GROUPS)
+    chosen = set()
+    for item in value.split(','):
+        item = item.strip().lower()
+        if not item:
+            continue
+        if item == 'all':
+            return list(TELEMETRY_GROUPS)
+        if item not in TELEMETRY_GROUPS:
+            himutils.fatal(f'unknown telemetry group {item}, use '
+                           f"{', '.join(TELEMETRY_GROUPS)} or all")
+        chosen.add(item)
+    if not chosen:
+        himutils.fatal('--telemetry was given no group, use '
+                       f"{', '.join(TELEMETRY_GROUPS)} or all")
+    return [name for name in TELEMETRY_GROUPS if name in chosen]
+
+def collect_telemetry(project, period, groups):
     """
     Collect the cpu and memory use of the project over the period,
     summed over the instances it is running.
@@ -421,6 +456,7 @@ def collect_telemetry(project, period):
     telemetry = {
         'start': fmt_time(start),
         'end': fmt_time(end),
+        'groups': groups,
         'instances': len(instances),
         'allocated_vcpus': sum(int(instance.flavor.get('vcpus') or 0)
                                for _region, instance in instances),
@@ -428,17 +464,25 @@ def collect_telemetry(project, period):
                                     for _region, instance in instances)}
     if not instances:
         return telemetry
-    names = {instance.id: instance_metric_names(region, instance)
-             for region, instance in instances}
-    telemetry['cpu'] = collect_cpu(instances, names, period)
-    telemetry['vcpus'] = collect_gauge(instances, names, VCPUS_METRIC, period)
-    telemetry['memory_resident'] = collect_gauge(
-        instances, names, MEMORY_RESIDENT_METRIC, period)
-    telemetry['memory_allocated'] = collect_gauge(
-        instances, names, MEMORY_ALLOCATED_METRIC, period)
-    telemetry['memory_usage'] = collect_gauge(
-        instances, names, MEMORY_USAGE_METRIC, period)
-    telemetry.update(collect_byte_rates(project, instances, period))
+    # The metrics of the instance resource are only needed by the cpu
+    # and memory groups, so the lookup per instance is skipped when
+    # neither was asked for.
+    names = {}
+    if {'cpu', 'memory'}.intersection(groups):
+        names = {instance.id: instance_metric_names(region, instance)
+                 for region, instance in instances}
+    if 'cpu' in groups:
+        telemetry['cpu'] = collect_cpu(instances, names, period)
+        telemetry['vcpus'] = collect_gauge(instances, names, VCPUS_METRIC,
+                                           period)
+    if 'memory' in groups:
+        telemetry['memory_resident'] = collect_gauge(
+            instances, names, MEMORY_RESIDENT_METRIC, period)
+        telemetry['memory_allocated'] = collect_gauge(
+            instances, names, MEMORY_ALLOCATED_METRIC, period)
+        telemetry['memory_usage'] = collect_gauge(
+            instances, names, MEMORY_USAGE_METRIC, period)
+    telemetry.update(collect_byte_rates(project, instances, period, groups))
     return telemetry
 
 def collect_cpu(instances, names, period):
@@ -502,7 +546,7 @@ def collect_gauge(instances, names, metric, period):
             'reporting': reporting,
             'values': sum_series(series)}
 
-def collect_byte_rates(project, instances, period):
+def collect_byte_rates(project, instances, period, groups):
     """
     The disk and network byte rates of the project, in bytes per
     second, summed over every disk and interface of its instances.
@@ -512,17 +556,26 @@ def collect_byte_rates(project, instances, period):
     to the project's own instances so that a resource left behind by a
     deleted one is not counted.
     """
+    byte_metrics = {key: (resource_type, metric)
+                    for key, (group, resource_type, metric)
+                    in BYTE_METRICS.items() if group in groups}
+    if not byte_metrics:
+        return {}
     wanted = {}
     for region, instance in instances:
         wanted.setdefault(region, set()).add(instance.id)
-    series = {key: [] for key in BYTE_METRICS}
-    owners = {key: set() for key in BYTE_METRICS}
-    found = {key: 0 for key in BYTE_METRICS}
+    series = {key: [] for key in byte_metrics}
+    owners = {key: set() for key in byte_metrics}
+    found = {key: 0 for key in byte_metrics}
+    resource_types = []
+    for resource_type, _metric in byte_metrics.values():
+        if resource_type not in resource_types:
+            resource_types.append(resource_type)
     for region, instance_ids in sorted(wanted.items()):
-        for resource_type in (DISK_RESOURCE_TYPE, NETWORK_RESOURCE_TYPE):
+        for resource_type in resource_types:
             for resource in search_resources(region, resource_type,
                                              project.id, instance_ids):
-                for key, (owner_type, metric) in BYTE_METRICS.items():
+                for key, (owner_type, metric) in byte_metrics.items():
                     if owner_type != resource_type:
                         continue
                     if metric not in (resource.get('metrics') or {}):
@@ -549,7 +602,7 @@ def collect_byte_rates(project, instances, period):
                   'collected': found[key],
                   'reporting': len(owners[key]),
                   'values': sum_series(series[key])}
-            for key, (_owner_type, metric) in BYTE_METRICS.items()}
+            for key, (_owner_type, metric) in byte_metrics.items()}
 
 def search_resources(region, resource_type, project_id, instance_ids):
     """
@@ -762,7 +815,9 @@ def output_telemetry(telemetry):
     if not telemetry['instances']:
         console.print(Text('  the project runs no instances', style='dim'))
         return
-    for group in TELEMETRY_CHARTS:
+    for name, group in TELEMETRY_CHARTS:
+        if name not in telemetry['groups']:
+            continue
         scale = chart_scale(telemetry, group)
         for title, key, style in group:
             output_chart(title, telemetry, key, style, scale)

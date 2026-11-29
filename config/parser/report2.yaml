@@ -20,11 +20,13 @@ opt_args:
     'sub':      ['project']
     'alias':    '-t'
     'dest':     'telemetry'
-    'help':     'report aggregated cpu and memory use for the instances of
-                 the project, drawn as charts'
-    'action':   'store_const'
-    'const':    true
-    'default':  false
+    'metavar':  '<groups>'
+    'nargs':    '?'
+    'const':    'all'
+    'help':     'report aggregated telemetry for the instances of the
+                 project, drawn as charts. Takes a comma separated list of
+                 cpu, memory, disk and network, and reports all of them
+                 when given no list'
   '--start':
     'sub':      ['project']
     'dest':     'start'

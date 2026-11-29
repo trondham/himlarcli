@@ -183,6 +183,9 @@ class Parser(object):
         - name: arg name. E.G. '-n'
         - alias: extra name to accept for the same arg. E.G. '-v' for
           '--verbose'. Shown first in the help, so use it for the short form
+        - const: value to store when the arg is given without one. Set it
+          together with "nargs: '?'" for an option that may be given on its
+          own. Defaults to True for store_const and to None otherwise
         - dest: variable name to store the result in
         - default: default value
         - help: help text
@@ -242,7 +245,8 @@ class Parser(object):
         kwargs['action'] = kwargs['action'] if 'action' in kwargs else 'store'
         kwargs['help'] = kwargs['help'] if 'help' in kwargs else dest
         kwargs['metavar'] = kwargs['metavar'] if 'metavar' in kwargs else dest
-        kwargs['const'] = True if kwargs['action'] == 'store_const' else None
+        if 'const' not in kwargs: # an explicit const in the yaml wins
+            kwargs['const'] = True if kwargs['action'] == 'store_const' else None
         names = [name] if not alias else [alias, name]
         try:
             parser.add_argument(*names, **kwargs)
