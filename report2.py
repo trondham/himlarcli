@@ -196,6 +196,15 @@ CHART_BLOCKS = ' ▁▂▃▄▅▆▇█'
 CHART_CEILING = '┄'
 CEILING_STYLE = 'yellow'
 
+# How far above the measured peak a ceiling may be and still be drawn,
+# and have the chart scaled to it. A project using 2 of its 40
+# allocated vcpus is the common case, and scaling that to the ceiling
+# leaves the use as a flat sliver along the bottom with seven eighths
+# of the chart given over to empty headroom. At 4 the ceiling appears
+# once the peak reaches a quarter of it, which is where seeing the
+# headroom is worth more than seeing the shape of the use.
+CEILING_MAX_RATIO = 4.0
+
 def make_console():
     """
     Build the console the report is printed on. Rich falls back to 80
@@ -841,10 +850,11 @@ def output_chart(title, telemetry, key, style, scale):
     project.
 
     A chart with a ceiling - the vcpus or the memory the project had
-    allocated - is drawn under it and scaled to it rather than to its
-    own peak, so that the height of a column is the share of what the
-    project had that was in use. The scale and the unit come from the
-    chart's group, so that two charts of one group can be compared.
+    allocated - is drawn under it and scaled to it, so that the height
+    of a column is the share of what the project had that was in use,
+    but only while the two are within CEILING_MAX_RATIO of each other.
+    The scale and the unit come from the chart's group, so that two
+    charts of one group can be compared.
     """
     console.print()
     series = telemetry.get(key) or {}
@@ -867,6 +877,14 @@ def output_chart(title, telemetry, key, style, scale):
     width = chart_width()
     ceiling = resample([None if value is None else value / scale['divisor']
                         for value in ceiling_values(telemetry, key)], width)
+    marks = ceiling_cells(ceiling, top)
+    columns = resample(values, width)
+    bars = chart_rows(columns, top)
+    # The legend is only earned if a ceiling mark lands somewhere no bar
+    # already covers. A project using all it has reaches the top row and
+    # keeps those cells, and then there is no dashed line to explain.
+    drawn = any(bars[row][column] == CHART_BLOCKS[0]
+                for row, cells in enumerate(marks) for column in cells)
 
     head = Text(f'{title}  ', style=f'bold {style}')
     # The long form first, the terse one when the terminal is too
@@ -880,7 +898,7 @@ def output_chart(title, telemetry, key, style, scale):
     ceiling_metric = (telemetry.get(CHART_CEILINGS.get(key))
                       or {}).get('metric')
     legend = f'  {CHART_CEILING * 3} {ceiling_metric} allocated' \
-        if ceiling else ''
+        if drawn else ''
     # Only if it fits: the legend wrapping onto a line of its own reads
     # worse than leaving it out, since the ceiling is drawn in its own
     # colour anyway.
@@ -888,11 +906,9 @@ def output_chart(title, telemetry, key, style, scale):
         head.append(legend, style=CEILING_STYLE)
     console.print(head)
 
-    columns = resample(values, width)
     labels = [format_value(top), format_value(0)]
     gutter = max(len(label) for label in labels)
-    marks = ceiling_cells(ceiling, top)
-    for row, line in enumerate(chart_rows(columns, top)):
+    for row, line in enumerate(bars):
         label = labels[0] if row == 0 else ''
         console.print(Text(f'{label:>{gutter}} ┤', style='dim')
                       + chart_line(line, marks[row], style))
@@ -923,22 +939,31 @@ def chart_scale(telemetry, group):
     converts the collected values to the unit they are drawn in, that
     unit, and the top of the axis.
 
-    A group of one scales to its own series, which for a chart with a
-    ceiling means scaling to the ceiling. A byte rate is collected in
-    B/s and given whichever multiple of a byte puts the group's peak
-    above 1, so that read and write stay comparable.
+    The axis goes to the measured peak, or to the ceiling when the peak
+    is within CEILING_MAX_RATIO of it, so that a chart is only given
+    over to headroom when the project is using enough of what it has
+    for the headroom to be the interesting part.
+
+    A byte rate is collected in B/s and given whichever multiple of a
+    byte puts the group's peak above 1, so that read and write stay
+    comparable.
     """
     peak = 0.0
+    ceiling_peak = 0.0
     unit = ''
     for _title, key, _style in group:
         series = telemetry.get(key) or {}
         unit = series.get('unit') or unit
         values = [value for value in (series.get('values') or [])
                   if value is not None]
-        values += [value for value in ceiling_values(telemetry, key)
-                   if value is not None]
         if values:
             peak = max(peak, max(values))
+        ceiling = [value for value in ceiling_values(telemetry, key)
+                   if value is not None]
+        if ceiling:
+            ceiling_peak = max(ceiling_peak, max(ceiling))
+    peak = ceiling_peak if 0 < ceiling_peak <= peak * CEILING_MAX_RATIO \
+        else peak
     if unit == 'B/s':
         for divisor, label in BYTE_UNITS:
             if peak >= divisor:
@@ -962,15 +987,22 @@ def ceiling_cells(ceiling, top):
     Which columns of each chart row hold the ceiling, top row first.
     The ceiling is marked in the row its value falls in, so it sits
     just above a column that fills everything the project had.
+
+    A ceiling above the top of the axis is left out rather than drawn
+    along the top row, where it would claim a level it is not at. That
+    is what happens to a chart the axis was not scaled to the ceiling
+    for, and the summary line reports the proportion instead.
     """
     rows = [set() for _ in range(CHART_HEIGHT)]
     if not ceiling or top <= 0:
         return rows
     scale = (CHART_HEIGHT * 8) / top
     for column, value in enumerate(ceiling):
-        if value is None or value <= 0:
+        if value is None or value <= 0 or value > top:
             continue
-        eighths = min(CHART_HEIGHT * 8, max(1, round(value * scale)))
+        eighths = max(1, round(value * scale))
+        if eighths > CHART_HEIGHT * 8:
+            continue
         rows[CHART_HEIGHT - 1 - (eighths - 1) // 8].add(column)
     return rows
 
