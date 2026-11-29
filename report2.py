@@ -107,54 +107,70 @@ TELEMETRY_DAYS = 30
 # therefore --format json, does not depend on how wide the window is.
 TELEMETRY_BUCKETS = 120
 
+# What the telemetry collects, as series key -> (resource type, metric,
+# aggregation, unit, conversion). The conversion turns one raw gnocchi
+# value into the unit, given the collection interval: a gauge ignores
+# the interval, a rate divides by it.
+#
 # 'cpu' is cumulative cpu time in nanoseconds, so the rate aggregation
-# is what turns it into cpu time spent per collection interval, and
-# dividing that by the interval gives cores busy. See get_series() for
-# why the interval is not the granularity the points are read at.
-CPU_METRIC = 'cpu'
-CPU_AGGREGATION = 'rate:mean'
-
-# 'vcpus' is the number of vcpus an instance's flavor gives it, sampled
-# over time, so summed over the project's instances it is the ceiling
-# its cpu use can reach - and unlike the flavors of the instances
-# running now, it follows instances created and deleted in the period.
-VCPUS_METRIC = 'vcpus'
-
-# The three memory metrics are three different quantities, not
-# fallbacks for one another: 'memory' is what the flavor allocated,
-# 'memory.resident' is what the instance occupies on the hypervisor,
-# and 'memory.usage' is what the guest reports using. The chart draws
-# resident under an allocated ceiling and reports the guest figure in
-# its summary, so that it means the same thing on every project rather
-# than changing with whichever metric the instances happen to have.
-MEMORY_RESIDENT_METRIC = 'memory.resident'
-MEMORY_ALLOCATED_METRIC = 'memory'
-MEMORY_USAGE_METRIC = 'memory.usage'
-
-# The metrics that are plain gauges, as metric -> (unit, scale). They
-# need no more than summing over the instances and a unit conversion:
-# the memory metrics are reported in MiB.
-GAUGE_AGGREGATION = 'mean'
-GAUGE_METRICS = {VCPUS_METRIC: ('vcpus', 1.0),
-                 MEMORY_RESIDENT_METRIC: ('GiB', 1 / 1024),
-                 MEMORY_ALLOCATED_METRIC: ('GiB', 1 / 1024),
-                 MEMORY_USAGE_METRIC: ('GiB', 1 / 1024)}
-
+# turns it into cpu time spent per collection interval, and dividing by
+# that interval gives cores busy. See pick_granularity() for why the
+# interval is not the granularity the points are read at. The four byte
+# counters work the same way, and a negative rate - a counter reset on
+# an instance rebuilt or migrated, or a device reattached - is reported
+# as idle rather than left to cancel out another instance.
+#
+# The three memory metrics are three different quantities, not fallbacks
+# for one another: 'memory' is what the flavor allocated,
+# 'memory.resident' is what the instance occupies on the hypervisor, and
+# 'memory.usage' is what the guest reports using. All are in MiB.
+#
 # disk.device.* and network.* are not on the instance resource:
-# ceilometer keeps one gnocchi resource per disk and per network
-# interface, so they are found by searching those resource types. All
-# four are cumulative byte counters, so the rate aggregation divided by
-# the granularity gives bytes per second.
-DISK_RESOURCE_TYPE = 'instance_disk'
-NETWORK_RESOURCE_TYPE = 'instance_network_interface'
-RATE_AGGREGATION = 'rate:mean'
-BYTE_METRICS = {
-    'disk_read': ('disk', DISK_RESOURCE_TYPE, 'disk.device.read.bytes'),
-    'disk_write': ('disk', DISK_RESOURCE_TYPE, 'disk.device.write.bytes'),
-    'network_in': ('network', NETWORK_RESOURCE_TYPE,
-                   'network.incoming.bytes'),
-    'network_out': ('network', NETWORK_RESOURCE_TYPE,
-                    'network.outgoing.bytes')}
+# ceilometer keeps one gnocchi resource per disk and per interface.
+INSTANCE_TYPE = 'instance'
+DISK_TYPE = 'instance_disk'
+NETWORK_TYPE = 'instance_network_interface'
+
+def gauge(scale=1.0):
+    """A gauge is reported as it is measured, give or take a unit."""
+    return lambda value, _interval: value * scale
+
+def rate(scale=1.0):
+    """A rate is per collection interval, so it is divided by it."""
+    return lambda value, interval: max(value, 0.0) * scale / interval
+
+SERIES = {
+    'cpu': (INSTANCE_TYPE, 'cpu', 'rate:mean', 'cores', rate(1 / 1e9)),
+    'vcpus': (INSTANCE_TYPE, 'vcpus', 'mean', 'vcpus', gauge()),
+    'memory_resident': (INSTANCE_TYPE, 'memory.resident', 'mean', 'GiB',
+                        gauge(1 / 1024)),
+    'memory_allocated': (INSTANCE_TYPE, 'memory', 'mean', 'GiB',
+                         gauge(1 / 1024)),
+    'memory_usage': (INSTANCE_TYPE, 'memory.usage', 'mean', 'GiB',
+                     gauge(1 / 1024)),
+    'disk_read': (DISK_TYPE, 'disk.device.read.bytes', 'rate:mean', 'B/s',
+                  rate()),
+    'disk_write': (DISK_TYPE, 'disk.device.write.bytes', 'rate:mean', 'B/s',
+                   rate()),
+    'network_in': (NETWORK_TYPE, 'network.incoming.bytes', 'rate:mean', 'B/s',
+                   rate()),
+    'network_out': (NETWORK_TYPE, 'network.outgoing.bytes', 'rate:mean',
+                    'B/s', rate())}
+
+# Which series each --telemetry group collects.
+GROUP_SERIES = {'cpu': ('cpu', 'vcpus'),
+                'memory': ('memory_resident', 'memory_allocated',
+                           'memory_usage'),
+                'disk': ('disk_read', 'disk_write'),
+                'network': ('network_in', 'network_out')}
+
+# The resource attribute that names the instance a resource belongs to,
+# which is what each resource type's series are grouped by. An instance
+# is its own resource, a disk and an interface carry the instance they
+# are attached to.
+GROUPBY = {INSTANCE_TYPE: 'id',
+           DISK_TYPE: 'instance_id',
+           NETWORK_TYPE: 'instance_id'}
 
 # Byte rates are collected in B/s and converted when drawn, since which
 # unit reads well depends on how busy the project is. Largest first.
@@ -450,15 +466,11 @@ def telemetry_groups():
 
 def collect_telemetry(project, period, groups):
     """
-    Collect the cpu and memory use of the project over the period,
-    summed over the instances it is running.
+    Collect the use of the project over the period, summed over the
+    instances it is running, for each group of charts asked for.
 
-    Each instance is read on its own and the series are summed here
-    rather than asking gnocchi to aggregate, so that the report can say
-    how many instances actually had measures. The series are averaged
-    onto one grid of TELEMETRY_BUCKETS buckets first, so the sum is of
-    comparable numbers rather than of whatever timestamps each instance
-    happened to report at.
+    Only the groups asked for are collected, so '-t cpu' makes no call
+    about disks or interfaces at all.
     """
     start, end = period
     instances = [(region, instance) for region in sorted(regions)
@@ -474,192 +486,126 @@ def collect_telemetry(project, period, groups):
                                     for _region, instance in instances)}
     if not instances:
         return telemetry
-    # The metrics of the instance resource are only needed by the cpu
-    # and memory groups, so the lookup per instance is skipped when
-    # neither was asked for.
-    names = {}
-    if {'cpu', 'memory'}.intersection(groups):
-        names = {instance.id: instance_metric_names(region, instance)
-                 for region, instance in instances}
-    if 'cpu' in groups:
-        telemetry['cpu'] = collect_cpu(instances, names, period)
-        telemetry['vcpus'] = collect_gauge(instances, names, VCPUS_METRIC,
-                                           period)
-    if 'memory' in groups:
-        telemetry['memory_resident'] = collect_gauge(
-            instances, names, MEMORY_RESIDENT_METRIC, period)
-        telemetry['memory_allocated'] = collect_gauge(
-            instances, names, MEMORY_ALLOCATED_METRIC, period)
-        telemetry['memory_usage'] = collect_gauge(
-            instances, names, MEMORY_USAGE_METRIC, period)
-    telemetry.update(collect_byte_rates(project, instances, period, groups))
+    for group in groups:
+        for key in GROUP_SERIES[group]:
+            telemetry[key] = collect_series(project, instances, period, key)
     return telemetry
 
-def collect_cpu(instances, names, period):
+def collect_series(project, instances, period, key):
     """
-    The cpu use of the project over the period, as cores busy. The rate
-    aggregation of 'cpu' is nanoseconds of cpu time per collection
-    interval, so dividing by that interval gives cores.
-    """
-    series = []
-    reporting = 0
-    collected = 0
-    for region, instance in instances:
-        if CPU_METRIC not in names[instance.id]:
-            logger.debug(f'=> no {CPU_METRIC} metric for {instance.name}')
-            continue
-        collected += 1
-        interval, points = get_series(region, instance.id, CPU_METRIC,
-                                      CPU_AGGREGATION, period)
-        if not points:
-            continue
-        reporting += 1
-        # A rate is negative across a counter reset, which is what a
-        # rebuilt or migrated instance looks like. Report that as idle
-        # rather than letting it cancel out another instance.
-        cores = [(timestamp, max(value, 0.0) / (interval * 1e9))
-                 for timestamp, value in points]
-        series.append(bucket_series(cores, period))
-    return {'metric': f'{CPU_METRIC} {CPU_AGGREGATION}',
-            'unit': 'cores',
-            'collected': collected,
-            'reporting': reporting,
-            'values': sum_series(series)}
+    Collect one series: the project's total of one metric over the
+    period, summed over whichever of its resources report it.
 
-def collect_gauge(instances, names, metric, period):
+    The series of each resource are summed here rather than by gnocchi,
+    onto one grid of TELEMETRY_BUCKETS buckets, so that the sum is of
+    comparable numbers rather than of whatever timestamps each resource
+    reported at, and so that the report can say how many instances had
+    measures.
     """
-    The project's total of one gauge metric over the period, summed
-    over its instances.
-    """
-    unit, scale = GAUGE_METRICS[metric]
+    resource_type, metric, aggregation, unit, convert = SERIES[key]
     series = []
-    reporting = 0
+    owners = set()
     collected = 0
-    for region, instance in instances:
-        if metric not in names[instance.id]:
-            logger.debug(f'=> no {metric} metric for {instance.name}')
-            continue
-        collected += 1
-        _interval, points = get_series(region, instance.id, metric,
-                                       GAUGE_AGGREGATION, period)
-        if not points:
-            continue
-        reporting += 1
-        series.append(bucket_series([(timestamp, value * scale)
-                                     for timestamp, value in points], period))
-    # 'collected' is how many instances have the metric at all, which
-    # reads differently from 'reporting', how many had measures in the
-    # period.
-    return {'metric': metric,
+    for region, instance_ids in sorted(instances_by_region(instances).items()):
+        for instance_id, rows in fetch_series(region, resource_type, metric,
+                                              aggregation, period, project.id,
+                                              instance_ids):
+            collected += 1
+            interval, points = pick_granularity(rows)
+            if not points:
+                continue
+            owners.add(instance_id)
+            series.append(bucket_series(
+                [(timestamp, convert(value, interval))
+                 for timestamp, value in points], period))
+    # 'collected' counts the resources gnocchi answered for, which for
+    # a disk or an interface is more than one per instance;
+    # 'reporting' counts instances either way, so the charts read
+    # alike. A resource gnocchi left out entirely counts as neither.
+    label = f'{metric} {aggregation}' if aggregation != 'mean' else metric
+    return {'metric': label,
             'unit': unit,
             'collected': collected,
-            'reporting': reporting,
+            'reporting': len(owners),
             'values': sum_series(series)}
 
-def collect_byte_rates(project, instances, period, groups):
-    """
-    The disk and network byte rates of the project, in bytes per
-    second, summed over every disk and interface of its instances.
-
-    One search per resource type and region finds all of them, which is
-    far cheaper than a lookup per instance, and the result is filtered
-    to the project's own instances so that a resource left behind by a
-    deleted one is not counted.
-    """
-    byte_metrics = {key: (resource_type, metric)
-                    for key, (group, resource_type, metric)
-                    in BYTE_METRICS.items() if group in groups}
-    if not byte_metrics:
-        return {}
+def instances_by_region(instances):
+    """The ids of the project's instances, grouped by region."""
     wanted = {}
     for region, instance in instances:
         wanted.setdefault(region, set()).add(instance.id)
-    series = {key: [] for key in byte_metrics}
-    owners = {key: set() for key in byte_metrics}
-    found = {key: 0 for key in byte_metrics}
-    resource_types = []
-    for resource_type, _metric in byte_metrics.values():
-        if resource_type not in resource_types:
-            resource_types.append(resource_type)
-    for region, instance_ids in sorted(wanted.items()):
-        for resource_type in resource_types:
-            for resource in search_resources(region, resource_type,
-                                             project.id, instance_ids):
-                for key, (owner_type, metric) in byte_metrics.items():
-                    if owner_type != resource_type:
-                        continue
-                    if metric not in (resource.get('metrics') or {}):
-                        continue
-                    found[key] += 1
-                    interval, points = get_series(region, resource['id'],
-                                                  metric, RATE_AGGREGATION,
-                                                  period)
-                    if not points:
-                        continue
-                    owners[key].add(resource.get('instance_id'))
-                    # A rate is negative across a counter reset, which
-                    # is what a device detached and reattached, or an
-                    # instance rebuilt, looks like.
-                    series[key].append(bucket_series(
-                        [(timestamp, max(value, 0.0) / interval)
-                         for timestamp, value in points], period))
-    # 'collected' counts the disks or interfaces that have the metric,
-    # where a gauge series counts instances; either way it says whether
-    # the metric is collected at all. 'reporting' counts instances in
-    # both, so the charts read the same way.
-    return {key: {'metric': metric,
-                  'unit': 'B/s',
-                  'collected': found[key],
-                  'reporting': len(owners[key]),
-                  'values': sum_series(series[key])}
-            for key, (_owner_type, metric) in byte_metrics.items()}
+    return wanted
 
-def search_resources(region, resource_type, project_id, instance_ids):
+def fetch_series(region, resource_type, metric, aggregation, period,
+                 project_id, instance_ids):
     """
-    The gnocchi resources of one type that belong to the project's
-    instances in one region, with their metrics. project_id is a
-    built-in attribute of every gnocchi resource, so one search finds
-    them all.
+    Fetch one metric for every resource of one type that belongs to the
+    project, as [(instance id, rows)] with one entry per resource.
+
+    This is one request per metric and region. Gnocchi finds the
+    project's resources itself - project_id is a built-in attribute of
+    every gnocchi resource - and groups the answer by the attribute
+    naming the instance each resource belongs to, so nothing has to be
+    looked up or fetched per instance, disk or interface.
+
+    No aggregation across metrics is asked for: the series come back
+    one per resource and are summed in collect_series(). That keeps the
+    per instance counts, keeps the clamping of a negative rate local,
+    and means needed_overlap and fill never come into it - gnocchi is
+    not being asked to decide what an absent instance contributes.
+
+    The answer is filtered to the project's own instances, so a
+    resource left behind by a deleted one is not counted.
     """
+    start, end = period
     client = gnocchi_client(region).get_client()
+    attribute = GROUPBY[resource_type]
     try:
-        resources = client.resource.search(
+        groups = client.aggregates.fetch(
+            operations=f'(metric {metric} {aggregation})',
+            search={'=': {'project_id': project_id}},
             resource_type=resource_type,
-            query={'=': {'project_id': project_id}},
-            details=True)
+            groupby=[attribute],
+            start=start,
+            stop=end)
     except gnocchi_exceptions.ClientException as exc:
-        logger.debug(f'=> cannot search {resource_type} in {region}: {exc}')
-        return []
-    logger.debug(f'=> {len(resources)} {resource_type} in {region}')
-    return [resource for resource in resources
-            if resource.get('instance_id') in instance_ids]
-
-def instance_metric_names(region, instance):
-    """
-    The names of the metrics gnocchi holds for one instance. An
-    instance that gnocchi has never seen has none, which is normal for
-    one created minutes ago.
-    """
-    client = gnocchi_client(region).get_client()
-    try:
-        resource = client.resource.get(resource_type='instance',
-                                       resource_id=instance.id)
-    except gnocchi_exceptions.ClientException as exc:
-        logger.debug(f'=> no gnocchi resource for {instance.name} '
+        logger.debug(f'=> no {metric} {aggregation} for {resource_type} '
                      f'in {region}: {exc}')
-        return ()
-    return tuple(resource.get('metrics', {}))
+        return []
+    found = []
+    for group in groups:
+        instance_id = (group.get('group') or {}).get(attribute)
+        if instance_id not in instance_ids:
+            logger.debug(f'=> skip {resource_type} of {instance_id}, '
+                         'not an instance of this project')
+            continue
+        for rows in leaf_series((group.get('measures') or {}).get('measures')):
+            found.append((instance_id, rows))
+    logger.debug(f'=> {len(found)} {metric} series in {region}')
+    return found
 
-def get_series(region, resource_id, metric, aggregation, period):
+def leaf_series(measures):
     """
-    Fetch one metric of one instance, as (interval, [(timestamp,
-    value)]).
+    Yield every time series in an aggregates answer. Gnocchi nests them
+    by resource id, then metric name, then aggregation, and a group
+    holds one per resource, so an instance with two disks yields two.
+    """
+    if isinstance(measures, list):
+        yield measures
+    elif isinstance(measures, dict):
+        for value in measures.values():
+            yield from leaf_series(value)
+
+def pick_granularity(rows):
+    """
+    Choose which granularity's points to use out of a series, as
+    (interval, [(timestamp, value)]).
 
     Gnocchi answers with every granularity its archive policy keeps,
     mixed together - 10 minutes, an hour and a day for nrec-telemetry -
     so one of them is picked for the points: the coarsest that still
-    holds a point per chart bucket. That keeps the response small
-    without losing any resolution the report would have shown.
+    holds a point per chart bucket. That keeps the work down without
+    losing any resolution the report would have shown.
 
     'interval' is the finest granularity the policy keeps, which is
     what a rate has to be divided by, and not the granularity the
@@ -671,20 +617,8 @@ def get_series(region, resource_id, metric, aggregation, period):
     consecutive 600s points of 3.87e9 come back as a single 3600s point
     of 3.873e9 - their mean, not their sum.
     """
-    start, end = period
-    client = gnocchi_client(region).get_client()
-    try:
-        measures = client.metric.get_measures(metric=metric,
-                                              resource_id=resource_id,
-                                              aggregation=aggregation,
-                                              start=start,
-                                              stop=end)
-    except gnocchi_exceptions.ClientException as exc:
-        logger.debug(f'=> no {metric} {aggregation} for {resource_id} '
-                     f'in {region}: {exc}')
-        return None, []
     by_granularity = {}
-    for timestamp, granularity, value in measures:
+    for timestamp, granularity, value in rows:
         by_granularity.setdefault(granularity, []).append((timestamp, value))
     if not by_granularity:
         return None, []
@@ -862,9 +796,13 @@ def output_chart(title, telemetry, key, style, scale):
               for value in series.get('values') or []]
     present = [value for value in values if value is not None]
     if not series.get('collected'):
+        # Gnocchi may leave a resource out of an aggregates answer
+        # altogether when it has nothing to say about it, so this
+        # cannot tell a metric nobody collects from one with no
+        # measures in the period. The message covers both.
         output_no_chart(title, telemetry, key,
-                        f"{series.get('metric', key)} is not collected on "
-                        "any of the project's instances")
+                        f"gnocchi returned no {series.get('metric', key)} "
+                        "for this project's instances in this period")
         return
     if not present:
         output_no_chart(title, telemetry, key,
