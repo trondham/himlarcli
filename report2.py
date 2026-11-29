@@ -6,7 +6,8 @@ The 'project' action reports one project: its metadata, the users that
 hold a role in it, and the resources it is running. Without
 '--verbose' the resources are reported as counts per region, with it
 every zone, volume, image and instance is listed in a table of its
-own.
+own. '--telemetry' adds the project's aggregated cpu and memory use
+over a time period, drawn as charts.
 
 The human readable output is rendered with rich, and lives in the
 output functions below rather than in himlarcli, so that the library
@@ -16,13 +17,16 @@ something other than a terminal.
 """
 
 import json
+import os
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
 from himlarcli import tests
 tests.is_virtual_env()
 
+from gnocchiclient import exceptions as gnocchi_exceptions
 from rich import box
 from rich.console import Console
 from rich.rule import Rule
@@ -32,6 +36,7 @@ from rich.text import Text
 from himlarcli.cinder import Cinder
 from himlarcli.designate import Designate
 from himlarcli.glance import Glance
+from himlarcli.gnocchi import Gnocchi
 from himlarcli.keystone import Keystone
 from himlarcli.nova import Nova
 from himlarcli.parser import Parser
@@ -50,10 +55,7 @@ regions = himutils.get_regions(options, kc)
 if not regions:
     himutils.fatal('no regions found with this name!')
 
-# Width used when stdout is not a terminal. Rich falls back to 80
-# columns when it cannot ask the terminal for a size, which wraps the
-# wider resource tables into something unreadable as soon as the output
-# is piped or redirected.
+# Width used when stdout is not a terminal and COLUMNS is not set.
 REDIRECT_WIDTH = 200
 
 # Width of the rule under a project name. Fixed rather than the full
@@ -94,8 +96,48 @@ INSTANCE_COLUMNS = [('id', 'left'),
                     ('flavor', 'left'),
                     ('image', 'left')]
 
-console = Console(highlight=False,
-                  width=None if sys.stdout.isatty() else REDIRECT_WIDTH)
+# Telemetry. The nrec-telemetry archive policy keeps 10 minute points
+# for 30 days, hourly points for a year and daily points for ten, and
+# offers the 'mean' and 'rate:mean' aggregations.
+TELEMETRY_DAYS = 30
+
+# Number of time buckets every series is averaged into. Fixed rather
+# than taken from the terminal, so that the collected data, and
+# therefore --format json, does not depend on how wide the window is.
+TELEMETRY_BUCKETS = 120
+
+# 'cpu' is cumulative cpu time in nanoseconds, so the rate aggregation
+# is what turns it into cpu time spent per interval, and dividing that
+# by the interval gives cores busy.
+CPU_METRIC = 'cpu'
+CPU_AGGREGATION = 'rate:mean'
+
+# Memory in order of preference: what the guest reports using, what is
+# resident on the hypervisor, and - only if neither is collected - what
+# the flavor allocated. All three are in MiB.
+MEMORY_METRICS = ('memory.usage', 'memory.resident', 'memory')
+MEMORY_AGGREGATION = 'mean'
+
+# Chart geometry. The columns are drawn with the eighth-height block
+# glyphs, so a row is worth eight steps of resolution.
+CHART_HEIGHT = 8
+CHART_MAX_WIDTH = 120
+CHART_BLOCKS = ' ▁▂▃▄▅▆▇█'
+
+def make_console():
+    """
+    Build the console the report is printed on. Rich falls back to 80
+    columns when it cannot ask the terminal for a size, which wraps the
+    wider resource tables into something unreadable as soon as the
+    output is piped or redirected, so give it a generous width in that
+    case. An explicit COLUMNS still wins, so the width can be set for
+    a pipe too.
+    """
+    if sys.stdout.isatty() or os.environ.get('COLUMNS'):
+        return Console(highlight=False)
+    return Console(highlight=False, width=REDIRECT_WIDTH)
+
+console = make_console()
 
 #---------------------------------------------------------------------
 # Main functions
@@ -110,6 +152,9 @@ def action_project():
     if options.format == 'csv':
         himutils.fatal('csv cannot represent a nested project report, '
                        'use --format json')
+    if (options.start or options.end) and not options.telemetry:
+        himutils.fatal('--start and --end set the telemetry period, '
+                       'add --telemetry to report it')
     project = kc.get_project_by_name(project_name=options.project)
     if not project:
         himutils.fatal(f'no project found with name {options.project}')
@@ -137,6 +182,8 @@ def collect_project(project):
         report['instances'] = collect_instances(project)
     else:
         report['counts'] = collect_counts(project)
+    if options.telemetry:
+        report['telemetry'] = collect_telemetry(project, telemetry_period())
     return report
 
 def collect_metadata(project):
@@ -201,8 +248,7 @@ def collect_counts(project):
             search_opts={'project_id': project.id})
         images = glance_client(region).find_image(
             filters={'owner': project.id, 'visibility': 'private'})
-        instances = nova_client(region).get_project_instances(
-            project_id=project.id)
+        instances = project_instances(region, project.id)
         counts['volumes'][region] = len(volumes)
         counts['images'][region] = len(images)
         counts['instances'][region] = len(instances)
@@ -254,7 +300,7 @@ def collect_instances(project):
     instances = []
     for region in sorted(regions):
         logger.debug(f'=> list instances in region {region}')
-        found = nova_client(region).get_project_instances(project_id=project.id)
+        found = project_instances(region, project.id)
         for instance in found:
             ipv4, ipv6 = instance_addresses(instance)
             user = get_object('user', instance.user_id)
@@ -271,6 +317,222 @@ def collect_instances(project):
                               'image': f'{image_name} [{image_status}]'})
     return instances
 
+def telemetry_period():
+    """
+    Resolve --start and --end into the period to report, as a pair of
+    timezone aware UTC datetimes. With neither given the period is the
+    last TELEMETRY_DAYS days; with only --start it runs until now; with
+    only --end it runs for TELEMETRY_DAYS up to that end.
+    """
+    now = datetime.now(timezone.utc)
+    start = parse_timestamp(options.start, '--start')
+    end = parse_timestamp(options.end, '--end')
+    if not start and not end:
+        start, end = now - timedelta(days=TELEMETRY_DAYS), now
+    elif not end:
+        end = now
+    elif not start:
+        start = end - timedelta(days=TELEMETRY_DAYS)
+    if start >= end:
+        himutils.fatal(f'the telemetry period starts at {fmt_time(start)} '
+                       f'and ends at {fmt_time(end)}, which is not a period')
+    return start, end
+
+def collect_telemetry(project, period):
+    """
+    Collect the cpu and memory use of the project over the period,
+    summed over the instances it is running.
+
+    Each instance is read on its own and the series are summed here
+    rather than asking gnocchi to aggregate, so that the report can say
+    how many instances actually had measures. The series are averaged
+    onto one grid of TELEMETRY_BUCKETS buckets first, so the sum is of
+    comparable numbers rather than of whatever timestamps each instance
+    happened to report at.
+    """
+    start, end = period
+    instances = [(region, instance) for region in sorted(regions)
+                 for instance in project_instances(region, project.id)]
+    telemetry = {
+        'start': fmt_time(start),
+        'end': fmt_time(end),
+        'instances': len(instances),
+        'allocated_vcpus': sum(int(instance.flavor.get('vcpus') or 0)
+                               for _region, instance in instances),
+        'allocated_memory_mib': sum(int(instance.flavor.get('ram') or 0)
+                                    for _region, instance in instances)}
+    if not instances:
+        return telemetry
+    names = {instance.id: instance_metric_names(region, instance)
+             for region, instance in instances}
+    telemetry['cpu'] = collect_cpu(instances, names, period)
+    telemetry['memory'] = collect_memory(instances, names, period)
+    return telemetry
+
+def collect_cpu(instances, names, period):
+    """
+    The cpu use of the project over the period, as cores busy. The rate
+    aggregation of 'cpu' is nanoseconds of cpu time per granularity
+    interval, so dividing by the interval gives cores.
+    """
+    series = []
+    reporting = 0
+    collected = 0
+    for region, instance in instances:
+        if CPU_METRIC not in names[instance.id]:
+            logger.debug(f'=> no {CPU_METRIC} metric for {instance.name}')
+            continue
+        collected += 1
+        granularity, points = get_series(region, instance.id, CPU_METRIC,
+                                         CPU_AGGREGATION, period)
+        if not points:
+            continue
+        reporting += 1
+        # A rate is negative across a counter reset, which is what a
+        # rebuilt or migrated instance looks like. Report that as idle
+        # rather than letting it cancel out another instance.
+        cores = [(timestamp, max(value, 0.0) / (granularity * 1e9))
+                 for timestamp, value in points]
+        series.append(bucket_series(cores, period))
+    # No metric at all reads differently from a metric with no measures
+    # in the period, so say which it was.
+    return {'metric': f'{CPU_METRIC} {CPU_AGGREGATION}' if collected else None,
+            'unit': 'cores',
+            'reporting': reporting,
+            'values': sum_series(series)}
+
+def collect_memory(instances, names, period):
+    """
+    The memory use of the project over the period, in GiB. The metric
+    is chosen once for the whole project rather than per instance, so
+    that the total is not a mix of what guests use and what their
+    flavors allocated.
+    """
+    metric = choose_memory_metric(names)
+    if not metric:
+        return {'metric': None, 'unit': 'GiB', 'reporting': 0, 'values': []}
+    series = []
+    reporting = 0
+    for region, instance in instances:
+        if metric not in names[instance.id]:
+            continue
+        _granularity, points = get_series(region, instance.id, metric,
+                                          MEMORY_AGGREGATION, period)
+        if not points:
+            continue
+        reporting += 1
+        series.append(bucket_series([(timestamp, value / 1024.0)
+                                     for timestamp, value in points], period))
+    return {'metric': metric,
+            'unit': 'GiB',
+            'reporting': reporting,
+            'values': sum_series(series)}
+
+def choose_memory_metric(names):
+    """
+    Pick one memory metric for the whole project: the most meaningful
+    one that every instance reports, or failing that the most
+    meaningful one any of them reports. Not every instance collects
+    'memory.usage', since that needs the guest to report back, so
+    without this the project total could silently add used memory on
+    some instances to allocated memory on others.
+    """
+    present = list(names.values())
+    for metric in MEMORY_METRICS:
+        if present and all(metric in metrics for metrics in present):
+            return metric
+    for metric in MEMORY_METRICS:
+        if any(metric in metrics for metrics in present):
+            logger.debug(f'=> {metric} is missing on some instances')
+            return metric
+    return None
+
+def instance_metric_names(region, instance):
+    """
+    The names of the metrics gnocchi holds for one instance. An
+    instance that gnocchi has never seen has none, which is normal for
+    one created minutes ago.
+    """
+    client = gnocchi_client(region).get_client()
+    try:
+        resource = client.resource.get(resource_type='instance',
+                                       resource_id=instance.id)
+    except gnocchi_exceptions.ClientException as exc:
+        logger.debug(f'=> no gnocchi resource for {instance.name} '
+                     f'in {region}: {exc}')
+        return ()
+    return tuple(resource.get('metrics', {}))
+
+def get_series(region, resource_id, metric, aggregation, period):
+    """
+    Fetch one metric of one instance, as (granularity, [(timestamp,
+    value)]).
+
+    Gnocchi answers with every granularity its archive policy keeps,
+    mixed together - 10 minutes, an hour and a day for nrec-telemetry -
+    so one of them is picked: the coarsest that still holds a point per
+    chart bucket. That keeps the response small without losing any
+    resolution the report would have shown.
+    """
+    start, end = period
+    client = gnocchi_client(region).get_client()
+    try:
+        measures = client.metric.get_measures(metric=metric,
+                                              resource_id=resource_id,
+                                              aggregation=aggregation,
+                                              start=start,
+                                              stop=end)
+    except gnocchi_exceptions.ClientException as exc:
+        logger.debug(f'=> no {metric} {aggregation} for {resource_id} '
+                     f'in {region}: {exc}')
+        return None, []
+    by_granularity = {}
+    for timestamp, granularity, value in measures:
+        by_granularity.setdefault(granularity, []).append((timestamp, value))
+    if not by_granularity:
+        return None, []
+    for granularity in sorted(by_granularity, reverse=True):
+        if len(by_granularity[granularity]) >= TELEMETRY_BUCKETS:
+            return granularity, by_granularity[granularity]
+    finest = min(by_granularity)
+    return finest, by_granularity[finest]
+
+def bucket_series(points, period):
+    """
+    Average one instance's series into TELEMETRY_BUCKETS equal buckets
+    spanning the period. A bucket with no measure in it is None rather
+    than zero, so that a gap in the data is not reported as idle.
+    """
+    start, end = period
+    span = (end - start).total_seconds()
+    totals = [0.0] * TELEMETRY_BUCKETS
+    counts = [0] * TELEMETRY_BUCKETS
+    for timestamp, value in points:
+        offset = (timestamp - start).total_seconds()
+        if offset < 0 or offset >= span:
+            continue
+        index = int(offset / span * TELEMETRY_BUCKETS)
+        totals[index] += value
+        counts[index] += 1
+    return [total / count if count else None
+            for total, count in zip(totals, counts)]
+
+def sum_series(series):
+    """
+    Sum the per instance series into one project series. A bucket is
+    None only where no instance reported at all, so an instance that
+    was not running for part of the period does not blank out the
+    project total for that part.
+    """
+    if not series:
+        return []
+    totals = []
+    for index in range(TELEMETRY_BUCKETS):
+        values = [instance[index] for instance in series
+                  if instance[index] is not None]
+        totals.append(sum(values) if values else None)
+    return totals
+
 #---------------------------------------------------------------------
 # Output functions
 #---------------------------------------------------------------------
@@ -284,6 +546,8 @@ def output_project(report):
                                 ('instances', 'Instances', INSTANCE_COLUMNS)):
         if key in report:
             output_resources(title, columns, report[key])
+    if 'telemetry' in report:
+        output_telemetry(report['telemetry'])
     console.print()
 
 def output_header(metadata):
@@ -364,6 +628,146 @@ def output_resources(title, columns, rows):
     console.print()
     console.print(table)
 
+def output_telemetry(telemetry):
+    """Print the telemetry period, then one chart per metric."""
+    console.print()
+    header = Text('Telemetry  ', style='bold')
+    header.append(f"{telemetry['start']} to {telemetry['end']} UTC, "
+                  f"{telemetry['instances']} instance(s)", style='dim')
+    console.print(header)
+    if not telemetry['instances']:
+        console.print(Text('  the project runs no instances', style='dim'))
+        return
+    output_chart('CPU', telemetry, 'cpu', 'cyan')
+    output_chart('Memory', telemetry, 'memory', 'magenta')
+
+def output_chart(title, telemetry, key, style):
+    """
+    Draw one metric as a column chart of block glyphs, one column per
+    time bucket, scaled to the peak of the series. A bucket where
+    nothing reported is left blank rather than drawn as zero, so a gap
+    in the data does not look like an idle project.
+    """
+    console.print()
+    series = telemetry.get(key) or {}
+    values = series.get('values') or []
+    present = [value for value in values if value is not None]
+    if not series.get('metric'):
+        console.print(Text(f'{title}: no metric is collected for the '
+                           "project's instances", style='dim'))
+        return
+    if not present:
+        console.print(Text(f"{title}: gnocchi has no {series['metric']} "
+                           'measures in this period', style='dim'))
+        return
+
+    peak = max(present)
+    unit = series['unit']
+    head = Text(f'{title}  ', style=f'bold {style}')
+    head.append(f"project total in {unit}, from {series['metric']} on "
+                f"{series['reporting']} of {telemetry['instances']} instances",
+                style='dim')
+    console.print(head)
+
+    width = chart_width()
+    columns = resample(values, width)
+    labels = [format_value(peak), format_value(0)]
+    gutter = max(len(label) for label in labels)
+    for row, line in enumerate(chart_rows(columns, peak)):
+        label = labels[0] if row == 0 else ''
+        console.print(Text(f'{label:>{gutter}} ┤', style='dim')
+                      + Text(line, style=style))
+    console.print(Text(f'{labels[1]:>{gutter}} ┼' + '─' * width,
+                       style='dim'))
+    console.print(Text(' ' * (gutter + 2)
+                       + axis_labels(telemetry['start'], telemetry['end'],
+                                     width),
+                       style='dim'))
+
+    average = sum(present) / len(present)
+    reference_label, reference = chart_reference(telemetry, key)
+    summary = (f'min {format_value(min(present))}   '
+               f'avg {format_value(average)}   '
+               f'max {format_value(peak)} {unit}')
+    if reference > 0:
+        # Only if it fits: a wrapped summary line reads worse than one
+        # without the proportion, which the chart already implies.
+        extra = (f'   ·   avg {average / reference * 100:.0f}% of '
+                 f'{format_value(reference)} {reference_label}')
+        if gutter + 2 + len(summary) + len(extra) <= console.width:
+            summary += extra
+    console.print(Text(' ' * (gutter + 2) + summary, style='dim'))
+
+def chart_reference(telemetry, key):
+    """
+    What the project has allocated for this metric, to put the measured
+    use in proportion. Taken from the flavors of the running instances,
+    not from gnocchi.
+    """
+    if key == 'cpu':
+        return 'allocated vcpus', float(telemetry['allocated_vcpus'])
+    return 'allocated GiB', telemetry['allocated_memory_mib'] / 1024.0
+
+def chart_rows(columns, peak):
+    """
+    Render the columns as CHART_HEIGHT rows of block glyphs, top row
+    first. A column is scaled to eighths of a row, and anything above
+    zero is given at least one eighth, so a small but real value shows
+    as a sliver instead of as nothing.
+    """
+    scale = (CHART_HEIGHT * 8) / peak if peak > 0 else 0
+    rows = []
+    for row in range(CHART_HEIGHT - 1, -1, -1):
+        line = []
+        for value in columns:
+            if value is None:
+                line.append(' ')
+                continue
+            total = max(1, round(value * scale)) if value > 0 else 0
+            eighths = min(8, max(0, total - row * 8))
+            line.append(CHART_BLOCKS[eighths])
+        rows.append(''.join(line))
+    return rows
+
+def resample(values, width):
+    """
+    Squeeze the bucket series into `width` columns by averaging, for a
+    terminal narrower than TELEMETRY_BUCKETS. A column is None only
+    where every bucket in it is.
+    """
+    if width >= len(values):
+        return values
+    columns = []
+    for index in range(width):
+        chunk = values[int(index * len(values) / width):
+                       int((index + 1) * len(values) / width)]
+        present = [value for value in chunk if value is not None]
+        columns.append(sum(present) / len(present) if present else None)
+    return columns
+
+def chart_width():
+    """
+    How many columns a chart gets: the console width less the y axis
+    gutter, capped so that a very wide terminal does not stretch the
+    series past the resolution it was collected at.
+    """
+    return max(20, min(CHART_MAX_WIDTH, TELEMETRY_BUCKETS, console.width - 10))
+
+def axis_labels(start, end, width):
+    """The period ends under the two ends of the x axis."""
+    pad = width - len(start) - len(end)
+    if pad < 2:
+        return start
+    return f'{start}{" " * pad}{end}'
+
+def format_value(value):
+    """
+    Format a telemetry value for a label: two decimals while the
+    numbers are small, none once they are large enough that the
+    decimals are noise.
+    """
+    return f'{value:.0f}' if abs(value) >= 100 else f'{value:.2f}'
+
 def format_count(count):
     """
     Format a resource count for the metadata block: a plain number for
@@ -396,6 +800,20 @@ def glance_client(region):
 def nova_client(region):
     """One nova client per region, built on demand and reused."""
     return himutils.get_client(Nova, options, logger, region)
+
+@lru_cache(maxsize=None)
+def gnocchi_client(region):
+    """One gnocchi client per region, built on demand and reused."""
+    return himutils.get_client(Gnocchi, options, logger, region)
+
+@lru_cache(maxsize=None)
+def project_instances(region, project_id):
+    """
+    The instances of one project in one region. Memoized because the
+    counts, the instance table and the telemetry all need the same
+    listing.
+    """
+    return nova_client(region).get_project_instances(project_id=project_id)
 
 @lru_cache(maxsize=None)
 def get_object(obj_type, obj_id):
@@ -445,6 +863,28 @@ def instance_addresses(instance):
             elif interface.get('version') == 6:
                 ipv6.append(interface['addr'])
     return ipv4, ipv6
+
+def parse_timestamp(value, option):
+    """
+    Parse a --start or --end value as a UTC timestamp. A bare date is
+    midnight UTC on that date.
+    """
+    if not value:
+        return None
+    for timeformat in ('%Y-%m-%d', '%Y-%m-%dT%H:%M', '%Y-%m-%dT%H:%M:%S',
+                       '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S'):
+        try:
+            return datetime.strptime(value, timeformat).replace(
+                tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    himutils.fatal(f'{option} {value} is not a timestamp, use YYYY-MM-DD '
+                   'or YYYY-MM-DDTHH:MM, in UTC')
+    return None
+
+def fmt_time(timestamp):
+    """Format a period end for a header or an axis label."""
+    return timestamp.strftime('%Y-%m-%d %H:%M')
 
 def short_date(timestamp):
     """

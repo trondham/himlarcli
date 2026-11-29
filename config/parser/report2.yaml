@@ -16,6 +16,28 @@ opt_args:
     'dest':     'region'
     'help':     'only use this region'
     'weight':   90
+  '--telemetry':
+    'sub':      ['project']
+    'alias':    '-t'
+    'dest':     'telemetry'
+    'help':     'report aggregated cpu and memory use for the instances of
+                 the project, drawn as charts'
+    'action':   'store_const'
+    'const':    true
+    'default':  false
+  '--start':
+    'sub':      ['project']
+    'dest':     'start'
+    'metavar':  '<timestamp>'
+    'help':     'start of the telemetry period, as YYYY-MM-DD or
+                 YYYY-MM-DDTHH:MM in UTC. Defaults to 30 days before the
+                 end of the period'
+  '--end':
+    'sub':      ['project']
+    'dest':     'end'
+    'metavar':  '<timestamp>'
+    'help':     'end of the telemetry period, as YYYY-MM-DD or
+                 YYYY-MM-DDTHH:MM in UTC. Defaults to now'
   '--verbose':
     'sub':      ['project']
     'alias':    '-v'
