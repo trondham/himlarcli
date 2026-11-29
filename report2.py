@@ -138,8 +138,45 @@ GAUGE_METRICS = {VCPUS_METRIC: ('vcpus', 1.0),
                  MEMORY_ALLOCATED_METRIC: ('GiB', 1 / 1024),
                  MEMORY_USAGE_METRIC: ('GiB', 1 / 1024)}
 
+# disk.device.* and network.* are not on the instance resource:
+# ceilometer keeps one gnocchi resource per disk and per network
+# interface, so they are found by searching those resource types. All
+# four are cumulative byte counters, so the rate aggregation divided by
+# the granularity gives bytes per second.
+DISK_RESOURCE_TYPE = 'instance_disk'
+NETWORK_RESOURCE_TYPE = 'instance_network_interface'
+RATE_AGGREGATION = 'rate:mean'
+BYTE_METRICS = {'disk_read': (DISK_RESOURCE_TYPE, 'disk.device.read.bytes'),
+                'disk_write': (DISK_RESOURCE_TYPE, 'disk.device.write.bytes'),
+                'network_in': (NETWORK_RESOURCE_TYPE, 'network.incoming.bytes'),
+                'network_out': (NETWORK_RESOURCE_TYPE,
+                                'network.outgoing.bytes')}
+
+# Byte rates are collected in B/s and converted when drawn, since which
+# unit reads well depends on how busy the project is. Largest first.
+BYTE_UNITS = ((1024 ** 3, 'GiB/s'), (1024 ** 2, 'MiB/s'),
+              (1024, 'KiB/s'), (1, 'B/s'))
+
 # Which collected series is drawn as a ceiling over which chart.
 CHART_CEILINGS = {'cpu': 'vcpus', 'memory_resident': 'memory_allocated'}
+
+# What a chart without a ceiling series compares its use against, as
+# chart -> (label, telemetry field, scale). A snapshot of the flavors
+# of the instances running now, so only a fallback.
+CHART_SNAPSHOTS = {'cpu': ('allocated vcpus', 'allocated_vcpus', 1.0),
+                   'memory_resident': ('allocated GiB',
+                                       'allocated_memory_mib', 1 / 1024)}
+
+# The charts the telemetry draws, in order, as groups of
+# (title, series, style). The charts of a group share a y axis and a
+# unit, so that the two directions of the same traffic can be compared
+# by eye instead of each being scaled to its own peak.
+TELEMETRY_CHARTS = ((('CPU', 'cpu', 'cyan'),),
+                    (('Memory', 'memory_resident', 'magenta'),),
+                    (('Disk read', 'disk_read', 'green'),
+                     ('Disk write', 'disk_write', 'green')),
+                    (('Network in', 'network_in', 'blue'),
+                     ('Network out', 'network_out', 'blue')))
 
 # Chart geometry. The columns are drawn with the eighth-height block
 # glyphs, so a row is worth eight steps of resolution.
@@ -401,6 +438,7 @@ def collect_telemetry(project, period):
         instances, names, MEMORY_ALLOCATED_METRIC, period)
     telemetry['memory_usage'] = collect_gauge(
         instances, names, MEMORY_USAGE_METRIC, period)
+    telemetry.update(collect_byte_rates(project, instances, period))
     return telemetry
 
 def collect_cpu(instances, names, period):
@@ -463,6 +501,75 @@ def collect_gauge(instances, names, metric, period):
             'collected': collected,
             'reporting': reporting,
             'values': sum_series(series)}
+
+def collect_byte_rates(project, instances, period):
+    """
+    The disk and network byte rates of the project, in bytes per
+    second, summed over every disk and interface of its instances.
+
+    One search per resource type and region finds all of them, which is
+    far cheaper than a lookup per instance, and the result is filtered
+    to the project's own instances so that a resource left behind by a
+    deleted one is not counted.
+    """
+    wanted = {}
+    for region, instance in instances:
+        wanted.setdefault(region, set()).add(instance.id)
+    series = {key: [] for key in BYTE_METRICS}
+    owners = {key: set() for key in BYTE_METRICS}
+    found = {key: 0 for key in BYTE_METRICS}
+    for region, instance_ids in sorted(wanted.items()):
+        for resource_type in (DISK_RESOURCE_TYPE, NETWORK_RESOURCE_TYPE):
+            for resource in search_resources(region, resource_type,
+                                             project.id, instance_ids):
+                for key, (owner_type, metric) in BYTE_METRICS.items():
+                    if owner_type != resource_type:
+                        continue
+                    if metric not in (resource.get('metrics') or {}):
+                        continue
+                    found[key] += 1
+                    granularity, points = get_series(region, resource['id'],
+                                                     metric, RATE_AGGREGATION,
+                                                     period)
+                    if not points:
+                        continue
+                    owners[key].add(resource.get('instance_id'))
+                    # A rate is negative across a counter reset, which
+                    # is what a device detached and reattached, or an
+                    # instance rebuilt, looks like.
+                    series[key].append(bucket_series(
+                        [(timestamp, max(value, 0.0) / granularity)
+                         for timestamp, value in points], period))
+    # 'collected' counts the disks or interfaces that have the metric,
+    # where a gauge series counts instances; either way it says whether
+    # the metric is collected at all. 'reporting' counts instances in
+    # both, so the charts read the same way.
+    return {key: {'metric': metric,
+                  'unit': 'B/s',
+                  'collected': found[key],
+                  'reporting': len(owners[key]),
+                  'values': sum_series(series[key])}
+            for key, (_owner_type, metric) in BYTE_METRICS.items()}
+
+def search_resources(region, resource_type, project_id, instance_ids):
+    """
+    The gnocchi resources of one type that belong to the project's
+    instances in one region, with their metrics. project_id is a
+    built-in attribute of every gnocchi resource, so one search finds
+    them all.
+    """
+    client = gnocchi_client(region).get_client()
+    try:
+        resources = client.resource.search(
+            resource_type=resource_type,
+            query={'=': {'project_id': project_id}},
+            details=True)
+    except gnocchi_exceptions.ClientException as exc:
+        logger.debug(f'=> cannot search {resource_type} in {region}: {exc}')
+        return []
+    logger.debug(f'=> {len(resources)} {resource_type} in {region}')
+    return [resource for resource in resources
+            if resource.get('instance_id') in instance_ids]
 
 def instance_metric_names(region, instance):
     """
@@ -655,10 +762,12 @@ def output_telemetry(telemetry):
     if not telemetry['instances']:
         console.print(Text('  the project runs no instances', style='dim'))
         return
-    output_chart('CPU', telemetry, 'cpu', 'cyan')
-    output_chart('Memory', telemetry, 'memory_resident', 'magenta')
+    for group in TELEMETRY_CHARTS:
+        scale = chart_scale(telemetry, group)
+        for title, key, style in group:
+            output_chart(title, telemetry, key, style, scale)
 
-def output_chart(title, telemetry, key, style):
+def output_chart(title, telemetry, key, style, scale):
     """
     Draw one metric as a column chart of block glyphs, one column per
     time bucket. A bucket where nothing reported is left blank rather
@@ -668,11 +777,13 @@ def output_chart(title, telemetry, key, style):
     A chart with a ceiling - the vcpus or the memory the project had
     allocated - is drawn under it and scaled to it rather than to its
     own peak, so that the height of a column is the share of what the
-    project had that was in use.
+    project had that was in use. The scale and the unit come from the
+    chart's group, so that two charts of one group can be compared.
     """
     console.print()
     series = telemetry.get(key) or {}
-    values = series.get('values') or []
+    values = [None if value is None else value / scale['divisor']
+              for value in series.get('values') or []]
     present = [value for value in values if value is not None]
     if not series.get('collected'):
         output_no_chart(title, telemetry, key,
@@ -685,15 +796,20 @@ def output_chart(title, telemetry, key, style):
                         'this period')
         return
 
-    peak = max(present)
-    unit = series['unit']
+    unit = scale['unit']
+    top = scale['top']
     width = chart_width()
-    ceiling = resample(ceiling_values(telemetry, key), width)
-    top = max([peak] + [value for value in ceiling if value is not None])
+    ceiling = resample([None if value is None else value / scale['divisor']
+                        for value in ceiling_values(telemetry, key)], width)
 
     head = Text(f'{title}  ', style=f'bold {style}')
+    # The long form first, the terse one when the terminal is too
+    # narrow for it, since a wrapped heading is hard to scan past.
     subject = (f"project total in {unit}, from {series['metric']} on "
                f"{series['reporting']} of {telemetry['instances']} instances")
+    if len(title) + 2 + len(subject) > console.width:
+        subject = (f"{unit}, {series['metric']}, "
+                   f"{series['reporting']}/{telemetry['instances']} instances")
     head.append(subject, style='dim')
     ceiling_metric = (telemetry.get(CHART_CEILINGS.get(key))
                       or {}).get('metric')
@@ -724,7 +840,7 @@ def output_chart(title, telemetry, key, style):
     average = sum(present) / len(present)
     summary = (f'min {format_value(min(present))}   '
                f'avg {format_value(average)}   '
-               f'max {format_value(peak)} {unit}')
+               f'max {format_value(max(present))} {unit}')
     for clause in chart_clauses(telemetry, key, average):
         # Only while they fit: a wrapped summary line reads worse than
         # one without a note the chart already implies. Stop at the
@@ -734,6 +850,35 @@ def output_chart(title, telemetry, key, style):
             break
         summary += extra
     console.print(Text(' ' * (gutter + 2) + summary, style='dim'))
+
+def chart_scale(telemetry, group):
+    """
+    The y axis that the charts of one group share: the divisor that
+    converts the collected values to the unit they are drawn in, that
+    unit, and the top of the axis.
+
+    A group of one scales to its own series, which for a chart with a
+    ceiling means scaling to the ceiling. A byte rate is collected in
+    B/s and given whichever multiple of a byte puts the group's peak
+    above 1, so that read and write stay comparable.
+    """
+    peak = 0.0
+    unit = ''
+    for _title, key, _style in group:
+        series = telemetry.get(key) or {}
+        unit = series.get('unit') or unit
+        values = [value for value in (series.get('values') or [])
+                  if value is not None]
+        values += [value for value in ceiling_values(telemetry, key)
+                   if value is not None]
+        if values:
+            peak = max(peak, max(values))
+    if unit == 'B/s':
+        for divisor, label in BYTE_UNITS:
+            if peak >= divisor:
+                return {'divisor': divisor, 'unit': label,
+                        'top': peak / divisor}
+    return {'divisor': 1, 'unit': unit, 'top': peak}
 
 def ceiling_values(telemetry, key):
     """
@@ -795,17 +940,14 @@ def chart_reference(telemetry, key):
     mean is preferred over the flavors of the instances running now,
     which is only a snapshot of what the project holds today.
     """
-    if key == 'cpu':
-        label, snapshot = ('allocated vcpus',
-                           float(telemetry['allocated_vcpus']))
-    else:
-        label, snapshot = ('allocated GiB',
-                           telemetry['allocated_memory_mib'] / 1024.0)
+    if key not in CHART_SNAPSHOTS:
+        return None, 0.0
+    label, field, field_scale = CHART_SNAPSHOTS[key]
     ceiling = [value for value in ceiling_values(telemetry, key)
                if value is not None]
     if ceiling:
         return label, sum(ceiling) / len(ceiling)
-    return label, snapshot
+    return label, telemetry[field] * field_scale
 
 def chart_clauses(telemetry, key, average):
     """
