@@ -100,16 +100,20 @@ INSTANCE_COLUMNS = [('id', 'left'),
 
 # How many api requests to have in flight at once. The report spends
 # nearly all of its time waiting for answers rather than computing, so
-# the limit is how many answers the cloud is willing to produce in
-# parallel, not anything local.
+# the limit is how many answers the cloud will produce in parallel,
+# not anything local.
 #
-# Telemetry is what reaches the limit: one request per metric and
-# region, so all nine metrics of one region go together, and the 27 of
-# three regions go in three rounds rather than four. Raising it further
-# only helps a site with several regions, and each of these requests
-# has gnocchi aggregate every resource of the project, so a round of
-# them is real work for one service.
-MAX_WORKERS = 12
+# It is not worth tuning. Telemetry is what reaches it, with one
+# request per metric and region, and taking it from 4 to 12 on a 23
+# instance project - three passes of its nine requests down to one -
+# left the report the same length to within the spread of repeating a
+# single setting. Every one of these requests has gnocchi aggregate
+# every resource of the project, so the work is the same however it is
+# spread, and a request slows by about what the saved pass gains. What
+# made this collection fast was asking 9 times instead of 290, not how
+# deeply the 9 overlap. Eight is the lower of two equal numbers: the
+# same report for half the load on one service at any moment.
+MAX_WORKERS = 8
 
 # Telemetry. The nrec-telemetry archive policy keeps 10 minute points
 # for 30 days, hourly points for a year and daily points for ten, and
