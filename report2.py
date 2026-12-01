@@ -111,11 +111,12 @@ QUOTA_FIELDS = (('instances', 'Instances', 1),
                 ('gigabytes_mass-storage-ssd', 'SSD storage (GiB)', 1),
                 ('volumes', 'Volumes', 1))
 
-# Quotas that belong to a volume type not every project may use, as
-# quota key -> volume type name. Cinder reports one of these for every
-# project whether or not it may use the type, so the quota says
-# nothing; the type's access list is what says, and the quota is
-# reported only where the project is on it.
+# Quotas that belong to a volume type, as quota key -> type name.
+# Cinder reports one of these for every project whether or not it may
+# use the type, so the quota says nothing on its own and is reported
+# only where the project may use the type. A type is not public in
+# every region: mass-storage-ssd is open to all in the test region and
+# granted project by project in production.
 QUOTA_VOLUME_TYPE = {'gigabytes_mass-storage-ssd': 'mass-storage-ssd'}
 
 # How many api requests to have in flight at once. The report spends
@@ -397,22 +398,27 @@ def list_volume_quota(region, project):
     logger.debug(f'=> get volume quota in region {region}')
     return cinder_client(region).get_quota(project.id, usage=True)
 
-def list_volume_type_access(region, project, volume_type):
+def may_use_volume_type(region, project, volume_type):
     """
-    Whether a project may use a private volume type in one region.
+    Whether a project may use a volume type in one region.
 
-    Access is granted per region and per project, the way project.py
-    grants it, so it is asked for the same way: find the type among
-    the ones that are not public, then look for the project on its
-    access list.
+    A public type is open to every project and needs nothing else
+    asked. A private one is granted project by project and region by
+    region, the way project.py grants it, so it is asked for the same
+    way: look for the project on the type's access list.
     """
-    logger.debug(f'=> get access to volume type {volume_type} in {region}')
+    logger.debug(f'=> check access to volume type {volume_type} in {region}')
     client = cinder_client(region)
-    found = [vtype for vtype in client.get_nonpublic_volume_types()
+    found = [vtype for vtype in client.get_volume_types()
              if vtype.name == volume_type]
     if not found:
-        logger.debug(f'=> no private volume type {volume_type} in {region}')
+        logger.debug(f'=> no volume type {volume_type} in {region}')
         return False
+    # A type cinder reports no visibility for is read as public, which
+    # is what a type is until it is made private.
+    if found[0].is_public is not False:
+        logger.debug(f'=> volume type {volume_type} is public in {region}')
+        return True
     access = client.get_volume_type_access(found[0])
     if access is None:
         # The cinder client logs the error it swallowed. Read it as no
@@ -546,7 +552,7 @@ def collect_quotas(project):
     jobs = []
     for region in used:
         jobs += [partial(lister, region, project) for lister in QUOTA_LISTED]
-        jobs += [partial(list_volume_type_access, region, project, volume_type)
+        jobs += [partial(may_use_volume_type, region, project, volume_type)
                  for _key, volume_type in gated]
     results = iter(in_parallel(jobs))
     quotas = {}
