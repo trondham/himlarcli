@@ -8,7 +8,8 @@ hold a role in it, and the resources it is running. Without
 every zone, volume, image and instance is listed in a table of its
 own. '--telemetry' adds the project's aggregated cpu, memory, disk and
 network use over a time period, drawn as charts, and can be limited to
-some of those.
+some of those. '--quota' adds its quotas and how much of each is in
+use; a pdf report always includes them.
 
 The human readable output is rendered with rich, and lives in the
 output functions below rather than in himlarcli, so that the library
@@ -18,6 +19,7 @@ something other than a terminal.
 """
 
 import json
+import math
 import os
 import re
 import sys
@@ -97,6 +99,22 @@ INSTANCE_COLUMNS = [('id', 'left'),
                     ('region', 'left'),
                     ('flavor', 'left'),
                     ('image', 'left')]
+
+# The quotas the report shows, in the printed order, as
+# (api key, label, divisor). The divisor turns the number the api
+# reports into the unit the label names: nova counts memory in MiB.
+# 'instances', 'cores' and 'ram' come from nova, the rest from cinder.
+QUOTA_FIELDS = (('instances', 'Instances', 1),
+                ('cores', 'vCPUs', 1),
+                ('ram', 'Memory (GiB)', 1024),
+                ('gigabytes', 'Storage (GiB)', 1),
+                ('gigabytes_mass-storage-ssd', 'SSD storage (GiB)', 1),
+                ('volumes', 'Volumes', 1))
+
+# Quotas reported only where the project has one. Every region grants
+# the rest, but an ssd quota of zero means the project has no ssd
+# storage there, and a pie of nothing is noise on every other report.
+QUOTA_OPTIONAL = ('gigabytes_mass-storage-ssd',)
 
 # How many api requests to have in flight at once. The report spends
 # nearly all of its time waiting for answers rather than computing, so
@@ -230,6 +248,12 @@ CHART_BLOCKS = ' ▁▂▃▄▅▆▇█'
 CHART_CEILING = '┄'
 CEILING_STYLE = 'yellow'
 
+# The bar a quota is drawn as in the terminal: how wide it is, and the
+# glyphs for the part in use and the part still free.
+QUOTA_BAR_WIDTH = 20
+QUOTA_BAR_USED = '█'
+QUOTA_BAR_FREE = '░'
+
 # PDF output. The template lives beside the parser config rather than
 # in this file, so that the layout can be changed without touching
 # python.
@@ -264,6 +288,15 @@ PDF_COLUMN_CLASS = {'id': 'id',
 # squeezing that into portrait costs more in hyphenation than a change
 # of orientation costs the reader.
 PDF_WIDE_COLUMNS = 7
+
+# Geometry and colours of a quota pie, in the svg's own user units. The
+# svg is scaled to its column by css, so the size only sets how fine
+# the outline is relative to the pie.
+PIE_SIZE = 100
+PIE_RADIUS = 46
+PIE_USED_COLOUR = '#1864ab'
+PIE_FREE_COLOUR = '#dde3ea'
+PIE_EDGE_COLOUR = '#b9c2cc'
 
 # How far above the measured peak a ceiling may be and still be drawn,
 # and have the chart scaled to it. A project using 2 of its 40
@@ -352,6 +385,16 @@ def list_instances(region, project):
     logger.debug(f'=> list instances in region {region}')
     return project_instances(region, project.id)
 
+def list_compute_quota(region, project):
+    """The nova quota of a project in one region, with its use."""
+    logger.debug(f'=> get compute quota in region {region}')
+    return nova_client(region).get_quota(project.id, detail=True)
+
+def list_volume_quota(region, project):
+    """The cinder quota of a project in one region, with its use."""
+    logger.debug(f'=> get volume quota in region {region}')
+    return cinder_client(region).get_quota(project.id, usage=True)
+
 #---------------------------------------------------------------------
 # Data collection
 #---------------------------------------------------------------------
@@ -363,6 +406,10 @@ def collect_project(project, groups):
     """
     report = {'metadata': collect_metadata(project),
               'users': collect_users(project)}
+    # A pdf always reports the quotas: it is read away from a terminal
+    # by someone who cannot ask for them again.
+    if options.quota or options.pdf:
+        report['quotas'] = collect_quotas(project)
     if options.verbose:
         report['zones'] = collect_zones(project)
         report['volumes'] = collect_volumes(project)
@@ -452,6 +499,55 @@ def collect_counts(project):
         for key, _lister in COUNTED:
             counts[key][region] = len(next(results))
     return counts
+
+# The quota listings one region needs. Nova and cinder answer
+# independently, so each is a job of its own.
+QUOTA_LISTED = (list_compute_quota, list_volume_quota)
+
+def collect_quotas(project):
+    """
+    The quotas of the project and how much of each is in use, per
+    region. Quotas are granted per region, so a project can sit at its
+    limit in one region and be empty in another.
+    """
+    used = sorted(regions)
+    prewarm(used, nova_client, cinder_client)
+    jobs = [partial(lister, region, project)
+            for region in used for lister in QUOTA_LISTED]
+    results = iter(in_parallel(jobs))
+    quotas = {}
+    for region in used:
+        reported = {}
+        for _lister in QUOTA_LISTED:
+            reported.update(next(results) or {})
+        quotas[region] = quota_amounts(reported)
+    return quotas
+
+def quota_amounts(reported):
+    """
+    Pick the quotas the report shows out of everything nova and cinder
+    answered with, as {key: {'used': n, 'limit': n}}.
+
+    'reserved' is left out of the amount in use: it counts resources
+    part way through being created, which is a moment rather than
+    something to report. A limit below zero means unlimited and is kept
+    as it came, so that the output can say so rather than draw it.
+
+    A quota the api does not report is left out rather than shown as
+    zero, as is an optional quota the project does not have.
+    """
+    amounts = {}
+    for key, _label, _divisor in QUOTA_FIELDS:
+        quota = reported.get(key)
+        if not isinstance(quota, dict):
+            logger.debug(f'=> no quota reported for {key}')
+            continue
+        used = quota.get('in_use', 0)
+        limit = quota.get('limit', 0)
+        if key in QUOTA_OPTIONAL and not used and not limit:
+            continue
+        amounts[key] = {'used': used, 'limit': limit}
+    return amounts
 
 def collect_zones(project):
     """The dns zones of the project. Designate is not region aware."""
@@ -790,6 +886,8 @@ def output_project(report):
     """Print one project report: a header, its metadata, its resources."""
     output_header(report['metadata'])
     output_metadata(report)
+    if 'quotas' in report:
+        output_quotas(report['quotas'])
     for key, title, columns in (('zones', 'Zones', ZONE_COLUMNS),
                                 ('volumes', 'Volumes', VOLUME_COLUMNS),
                                 ('images', 'Images', IMAGE_COLUMNS),
@@ -855,6 +953,49 @@ def output_metadata(report):
                       Text(format_count(report['counts'][key])))
 
     console.print(table)
+
+def output_quotas(quotas):
+    """
+    Print the quotas as one table per region: the amount in use out of
+    the limit, and a bar for the proportion the pdf draws as a pie.
+    """
+    for region in sorted(quotas):
+        rows = [(label, quotas[region][key], divisor)
+                for key, label, divisor in QUOTA_FIELDS
+                if key in quotas[region]]
+        if not rows:
+            continue
+        table = Table(box=box.SIMPLE_HEAD,
+                      title=f'Quotas ({region})',
+                      title_justify='left',
+                      title_style='bold',
+                      header_style='bold magenta',
+                      pad_edge=False,
+                      show_edge=False)
+        table.add_column('QUOTA', justify='left')
+        table.add_column('USED', justify='left')
+        table.add_column('USE', justify='left')
+        for label, quota, divisor in rows:
+            table.add_row(Text(label),
+                          Text(format_quota(quota, divisor)),
+                          quota_bar(quota_fraction(quota)))
+        console.print()
+        console.print(table)
+
+def quota_bar(fraction):
+    """
+    A quota as a bar of block glyphs with the percentage beside it.
+
+    An unlimited quota gets no bar: there is nothing for the use to be
+    a proportion of, and the column beside it already says so.
+    """
+    if fraction is None:
+        return Text('')
+    filled = min(round(fraction * QUOTA_BAR_WIDTH), QUOTA_BAR_WIDTH)
+    drawn = Text(QUOTA_BAR_USED * filled, style='blue')
+    drawn.append(QUOTA_BAR_FREE * (QUOTA_BAR_WIDTH - filled), style='dim')
+    drawn.append(f'  {fraction * 100:.0f}%')
+    return drawn
 
 def output_resources(title, columns, rows):
     """
@@ -1207,6 +1348,41 @@ def format_count(count):
     return ', '.join(f'{value} ({region})'
                      for region, value in sorted(count.items()))
 
+def quota_fraction(quota):
+    """
+    How much of a quota is in use, as a fraction, or None when the
+    quota is unlimited and there is no whole to be a part of.
+
+    Above 1 when the use is over the limit, which is what a project
+    looks like after its quota has been lowered under it. A limit of
+    zero has no fraction to speak of, so any use of it counts as full.
+    """
+    limit = quota['limit']
+    if limit is None or limit < 0:
+        return None
+    if not limit:
+        return 1.0 if quota['used'] else 0.0
+    return quota['used'] / limit
+
+def format_quota(quota, divisor):
+    """
+    A quota as the amount in use out of the limit, in the unit its
+    label names.
+    """
+    used = format_quota_value(quota['used'], divisor)
+    if quota['limit'] is None or quota['limit'] < 0:
+        return f'{used}, no limit'
+    return f'{used} of {format_quota_value(quota["limit"], divisor)}'
+
+def format_quota_value(value, divisor):
+    """
+    One quota figure in the unit its label names, without decimals it
+    does not need. Memory is counted in MiB and reported in GiB, where
+    a project granted 4096 reads as 4 and one granted 1536 as 1.5.
+    """
+    scaled = value / divisor
+    return f'{scaled:.0f}' if scaled == int(scaled) else f'{scaled:.1f}'
+
 #---------------------------------------------------------------------
 # PDF output
 #
@@ -1245,6 +1421,7 @@ def output_pdf(report, path):
         fields=pdf_metadata(report['metadata']),
         users=pdf_users(report),
         counts=pdf_counts(report),
+        quotas=pdf_quotas(report.get('quotas') or {}),
         tables=pdf_tables(report),
         telemetry=report.get('telemetry'),
         charts=pdf_charts(report.get('telemetry') or {}),
@@ -1290,6 +1467,70 @@ def pdf_counts(report):
     return [(key.capitalize(), format_count(counts[key]))
             for key in ('zones', 'volumes', 'images', 'instances')
             if key in counts]
+
+def pdf_quotas(quotas):
+    """
+    The quotas as a grid: one row per region, one column per quota any
+    region grants, with every pie drawn and every figure formatted.
+
+    A region without one of the quotas gets an empty cell rather than
+    having the rest shifted along, so that the rows line up and the
+    same quota is read down a column.
+    """
+    granted = [key for key, _label, _divisor in QUOTA_FIELDS
+               if any(key in fields for fields in quotas.values())]
+    blocks = []
+    for region in sorted(quotas):
+        pies = []
+        for key, label, divisor in QUOTA_FIELDS:
+            if key not in granted:
+                continue
+            quota = quotas[region].get(key)
+            if quota is None:
+                pies.append(None)
+                continue
+            fraction = quota_fraction(quota)
+            pies.append({'label': label,
+                         'svg': pie_svg(fraction),
+                         'amount': format_quota(quota, divisor),
+                         'percent': ('' if fraction is None
+                                     else f'{fraction * 100:.0f}%')})
+        if any(pies):
+            blocks.append({'region': region, 'pies': pies})
+    return blocks
+
+def pie_svg(fraction):
+    """
+    Draw one quota as a pie: the part in use out of the whole quota.
+
+    An unlimited quota is drawn as an empty circle, since it has no
+    whole to fill, and the figure under it says so. Use beyond the
+    limit fills the pie, there being no way to draw more than the whole
+    of one, so there too the figure carries the real number.
+    """
+    centre = PIE_SIZE / 2
+    parts = [f'<svg viewBox="0 0 {PIE_SIZE} {PIE_SIZE}" class="pie">',
+             f'<circle cx="{centre}" cy="{centre}" r="{PIE_RADIUS}" '
+             f'fill="{PIE_FREE_COLOUR}"/>']
+    if fraction is not None and fraction >= 1.0:
+        parts.append(f'<circle cx="{centre}" cy="{centre}" '
+                     f'r="{PIE_RADIUS}" fill="{PIE_USED_COLOUR}"/>')
+    elif fraction:
+        # Clockwise from twelve o'clock, as a pie is read.
+        angle = 2 * math.pi * fraction
+        x = centre + PIE_RADIUS * math.sin(angle)
+        y = centre - PIE_RADIUS * math.cos(angle)
+        large = 1 if fraction > 0.5 else 0
+        parts.append(f'<path d="M {centre},{centre} '
+                     f'L {centre},{centre - PIE_RADIUS} '
+                     f'A {PIE_RADIUS},{PIE_RADIUS} 0 {large},1 '
+                     f'{x:.2f},{y:.2f} Z" fill="{PIE_USED_COLOUR}"/>')
+    # The outline goes on top, so that a full pie keeps an edge.
+    parts.append(f'<circle cx="{centre}" cy="{centre}" r="{PIE_RADIUS}" '
+                 f'fill="none" stroke="{PIE_EDGE_COLOUR}" '
+                 f'stroke-width="1"/>')
+    parts.append('</svg>')
+    return ''.join(parts)
 
 def pdf_tables(report):
     """

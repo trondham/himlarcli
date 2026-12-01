@@ -49,6 +49,15 @@ opt_args:
     'action':   'store_const'
     'const':    true
     'default':  false
+  '--quota':
+    'sub':      ['project']
+    'alias':    '-q'
+    'dest':     'quota'
+    'help':     'report the quotas of the project and how much of each is
+                 in use, per region. A pdf report always includes them'
+    'action':   'store_const'
+    'const':    true
+    'default':  false
   '--pdf':
     'sub':      ['project']
     'dest':     'pdf'

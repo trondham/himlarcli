@@ -22,7 +22,9 @@
        border-bottom: 0.4pt solid #bbb; break-after: avoid; }
   h3 { font-size: 10pt; margin: 0 0 1mm 0; break-after: avoid; }
   h3 .metric { font-weight: normal; color: #777; font-size: 8pt; }
-  p.desc { margin: 0 0 3mm 0; color: #444; }
+  /* break-after keeps a heading and its line of context with what they
+     introduce, instead of being left behind at the foot of a page. */
+  p.desc { margin: 0 0 3mm 0; color: #444; break-after: avoid; }
 
   /* The metadata block: a two column list that may not be split. */
   table.fields { border-collapse: collapse; width: 100%; }
@@ -43,6 +45,17 @@
   table.rows td.nowrap { white-space: nowrap; }
   table.rows td.id { word-break: break-all; color: #555; }
   table.rows tr { break-inside: avoid; }
+
+  /* Quota pies. A fixed table rather than floats or flex, so that the
+     cells are the same width whether a project has four quotas or six,
+     and the pie in each is the same size. */
+  section.quota { break-inside: avoid; margin-bottom: 3mm; }
+  table.pies { width: 100%; table-layout: fixed; border-collapse: collapse; }
+  table.pies td { text-align: center; vertical-align: top; padding: 0 1.5mm; }
+  svg.pie { display: block; width: 19mm; height: 19mm; margin: 0 auto 1.2mm auto; }
+  table.pies p { margin: 0; font-size: 7.5pt; line-height: 1.3; }
+  table.pies p.label { color: #1864ab; }
+  table.pies p.percent { color: #777; }
 
   /* A table too wide for portrait gets landscape pages of its own. */
   @page wide { size: A4 landscape; }
@@ -83,6 +96,29 @@
   <tr><th>{{ label }}</th><td>{{ value }}</td></tr>
   {% endfor %}
 </table>
+
+{% if quotas %}
+<h2>Quotas</h2>
+{% for block in quotas %}
+<section class="quota">
+  <h3>{{ block.region }}</h3>
+  <table class="pies"><tr>
+    {% for pie in block.pies %}
+    <td>
+      {% if pie %}
+      {{ pie.svg | safe }}
+      <p class="label">{{ pie.label }}</p>
+      <p class="amount">{{ pie.amount }}</p>
+      {% if pie.percent %}
+      <p class="percent">{{ pie.percent }}</p>
+      {% endif %}
+      {% endif %}
+    </td>
+    {% endfor %}
+  </tr></table>
+</section>
+{% endfor %}
+{% endif %}
 
 {% if telemetry %}
 <h2>Usage {{ telemetry.start }} to {{ telemetry.end }} UTC</h2>
