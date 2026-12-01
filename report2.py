@@ -111,10 +111,12 @@ QUOTA_FIELDS = (('instances', 'Instances', 1),
                 ('gigabytes_mass-storage-ssd', 'SSD storage (GiB)', 1),
                 ('volumes', 'Volumes', 1))
 
-# Quotas reported only where the project has one. Every region grants
-# the rest, but an ssd quota of zero means the project has no ssd
-# storage there, and a pie of nothing is noise on every other report.
-QUOTA_OPTIONAL = ('gigabytes_mass-storage-ssd',)
+# Quotas that belong to a volume type not every project may use, as
+# quota key -> volume type name. Cinder reports one of these for every
+# project whether or not it may use the type, so the quota says
+# nothing; the type's access list is what says, and the quota is
+# reported only where the project is on it.
+QUOTA_VOLUME_TYPE = {'gigabytes_mass-storage-ssd': 'mass-storage-ssd'}
 
 # How many api requests to have in flight at once. The report spends
 # nearly all of its time waiting for answers rather than computing, so
@@ -395,6 +397,30 @@ def list_volume_quota(region, project):
     logger.debug(f'=> get volume quota in region {region}')
     return cinder_client(region).get_quota(project.id, usage=True)
 
+def list_volume_type_access(region, project, volume_type):
+    """
+    Whether a project may use a private volume type in one region.
+
+    Access is granted per region and per project, the way project.py
+    grants it, so it is asked for the same way: find the type among
+    the ones that are not public, then look for the project on its
+    access list.
+    """
+    logger.debug(f'=> get access to volume type {volume_type} in {region}')
+    client = cinder_client(region)
+    found = [vtype for vtype in client.get_nonpublic_volume_types()
+             if vtype.name == volume_type]
+    if not found:
+        logger.debug(f'=> no private volume type {volume_type} in {region}')
+        return False
+    access = client.get_volume_type_access(found[0])
+    if access is None:
+        # The cinder client logs the error it swallowed. Read it as no
+        # access rather than report a quota on a type the project may
+        # turn out not to be allowed to use.
+        return False
+    return any(granted.project_id == project.id for granted in access)
+
 #---------------------------------------------------------------------
 # Data collection
 #---------------------------------------------------------------------
@@ -509,24 +535,37 @@ def collect_quotas(project):
     The quotas of the project and how much of each is in use, per
     region. Quotas are granted per region, so a project can sit at its
     limit in one region and be empty in another.
+
+    Each region needs its two quota answers and, for a quota that
+    belongs to a private volume type, whether the project may use that
+    type there. All of it is asked for at once.
     """
     used = sorted(regions)
     prewarm(used, nova_client, cinder_client)
-    jobs = [partial(lister, region, project)
-            for region in used for lister in QUOTA_LISTED]
+    gated = sorted(QUOTA_VOLUME_TYPE.items())
+    jobs = []
+    for region in used:
+        jobs += [partial(lister, region, project) for lister in QUOTA_LISTED]
+        jobs += [partial(list_volume_type_access, region, project, volume_type)
+                 for _key, volume_type in gated]
     results = iter(in_parallel(jobs))
     quotas = {}
     for region in used:
         reported = {}
         for _lister in QUOTA_LISTED:
             reported.update(next(results) or {})
-        quotas[region] = quota_amounts(reported)
+        allowed = set()
+        for key, _volume_type in gated:
+            if next(results):
+                allowed.add(key)
+        quotas[region] = quota_amounts(reported, allowed)
     return quotas
 
-def quota_amounts(reported):
+def quota_amounts(reported, allowed):
     """
     Pick the quotas the report shows out of everything nova and cinder
-    answered with, as {key: {'used': n, 'limit': n}}.
+    answered with, as {key: {'used': n, 'limit': n}}. 'allowed' holds
+    the gated quotas the project may use in this region.
 
     'reserved' is left out of the amount in use: it counts resources
     part way through being created, which is a moment rather than
@@ -534,7 +573,7 @@ def quota_amounts(reported):
     as it came, so that the output can say so rather than draw it.
 
     A quota the api does not report is left out rather than shown as
-    zero, as is an optional quota the project does not have.
+    zero, as is a quota on a volume type the project may not use.
     """
     amounts = {}
     for key, _label, _divisor in QUOTA_FIELDS:
@@ -542,11 +581,11 @@ def quota_amounts(reported):
         if not isinstance(quota, dict):
             logger.debug(f'=> no quota reported for {key}')
             continue
-        used = quota.get('in_use', 0)
-        limit = quota.get('limit', 0)
-        if key in QUOTA_OPTIONAL and not used and not limit:
+        if key in QUOTA_VOLUME_TYPE and key not in allowed:
+            logger.debug(f'=> no access to the volume type of {key}')
             continue
-        amounts[key] = {'used': used, 'limit': limit}
+        amounts[key] = {'used': quota.get('in_use', 0),
+                        'limit': quota.get('limit', 0)}
     return amounts
 
 def collect_zones(project):
