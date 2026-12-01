@@ -73,7 +73,15 @@
   .xaxis { display: flex; justify-content: space-between; font-size: 7pt;
            color: #777; margin-left: 20mm; padding-top: 0.6mm; }
   p.summary { margin: 1mm 0 0 20mm; font-size: 8pt; }
+  p.summary + p.summary { margin-top: 0.4mm; }
   p.summary .sep { color: #aaa; }
+  /* A chart of two series has its axis across the middle, so the foot
+     of the frame is the bottom of the lower series, not zero. It is
+     given half again the height, since each series only has half of
+     it to fill. */
+  .area.paired { border-bottom-color: #ccc; }
+  .area.paired svg.plot { height: 36mm; }
+  p.summary .key { font-weight: bold; }
   p.empty { margin: 1mm 0 0 0; font-size: 8pt; color: #777; }
 </style>
 </head>
@@ -134,17 +142,35 @@
   <p class="empty">{{ chart.empty }}</p>
   {% else %}
   <div class="frame">
-    <div class="yaxis"><span>{{ chart.top }} {{ chart.unit }}</span><span>0</span></div>
-    <div class="area">{{ chart.svg | safe }}</div>
+    <div class="yaxis">
+      <span>{{ chart.top }} {{ chart.unit }}</span>
+      <span>0</span>
+      {% if chart.paired %}
+      <span>{{ chart.top }} {{ chart.unit }}</span>
+      {% endif %}
+    </div>
+    <div class="area{% if chart.paired %} paired{% endif %}">{{ chart.svg | safe }}</div>
   </div>
   <div class="xaxis"><span>{{ telemetry.start }}</span><span>{{ telemetry.end }}</span></div>
+  {% for series in chart.series %}
   <p class="summary">
-    min {{ chart.low }}, avg {{ chart.average }}, max {{ chart.peak }} {{ chart.unit }}
-    <span class="sep">&middot;</span> {{ chart.reporting }}
-    {% for clause in chart.clauses %}
+    {% if series.label %}
+    <span class="key" style="color: {{ series.colour }}">{{ series.label }}</span>
+    {% endif %}
+    {% if series.empty %}
+    {{ series.empty }}
+    {% else %}
+    min {{ series.low }}, avg {{ series.average }}, max {{ series.peak }} {{ chart.unit }}
+    <span class="sep">&middot;</span> {{ series.reporting }}
+    {% if series.metric %}
+    <span class="sep">&middot;</span> {{ series.metric }}
+    {% endif %}
+    {% for clause in series.clauses %}
     <span class="sep">&middot;</span> {{ clause }}
     {% endfor %}
+    {% endif %}
   </p>
+  {% endfor %}
   {% endif %}
 </section>
 {% endfor %}

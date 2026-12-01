@@ -226,19 +226,23 @@ CHART_SNAPSHOTS = {'cpu': ('allocated vcpus', 'allocated_vcpus', 1.0),
                    'memory_resident': ('allocated GiB',
                                        'allocated_memory_mib', 1 / 1024)}
 
-# The charts the telemetry draws, in order, as group name -> charts of
-# (title, series, style). The group names are what --telemetry takes,
-# and the charts of a group share a y axis and a unit, so that the two
-# directions of the same traffic can be compared by eye instead of each
-# being scaled to its own peak.
+# The charts the telemetry draws, in order, as
+# (group name, title, series), each series being (label, key, style).
+# The group names are what --telemetry takes.
+#
+# A chart with two series draws them against one another, the first
+# above the axis and the second below it, on one shared scale. Read
+# against write, and in against out, are one traffic seen from two
+# ends, and drawn this way they are one shape to read rather than two
+# charts to hold side by side in the head.
 TELEMETRY_CHARTS = (
-    ('cpu', (('CPU', 'cpu', 'cyan'),)),
-    ('memory', (('Memory', 'memory_resident', 'magenta'),)),
-    ('disk', (('Disk read', 'disk_read', 'green'),
-              ('Disk write', 'disk_write', 'green'))),
-    ('network', (('Network in', 'network_in', 'blue'),
-                 ('Network out', 'network_out', 'blue'))))
-TELEMETRY_GROUPS = tuple(name for name, _charts in TELEMETRY_CHARTS)
+    ('cpu', 'CPU', (('', 'cpu', 'cyan'),)),
+    ('memory', 'Memory', (('', 'memory_resident', 'magenta'),)),
+    ('disk', 'Disk', (('read', 'disk_read', 'green'),
+                      ('write', 'disk_write', 'cyan'))),
+    ('network', 'Network', (('in', 'network_in', 'blue'),
+                            ('out', 'network_out', 'magenta'))))
+TELEMETRY_GROUPS = tuple(group for group, _title, _series in TELEMETRY_CHARTS)
 
 # Chart geometry. The columns are drawn with the eighth-height block
 # glyphs, so a row is worth eight steps of resolution.
@@ -250,6 +254,20 @@ CHART_BLOCKS = ' ▁▂▃▄▅▆▇█'
 # vcpus the project has allocated above its cpu use.
 CHART_CEILING = '┄'
 CEILING_STYLE = 'yellow'
+
+# Glyphs for a chart of two series. A cell is filled whole, or by half
+# from the side the axis is on. Not the eighth-height blocks a single
+# series is drawn with: those only fill upward from the bottom of a
+# cell, and the characters that fill downward from the top in eighths
+# are missing from most terminal fonts.
+PAIR_FULL = '█'
+PAIR_UP = '▄'
+PAIR_DOWN = '▀'
+
+# Rows each series of a paired chart gets. Two steps to a row, so the
+# chart stands as tall as a single series one and each of its series
+# resolves to eight steps where a single series resolves to sixty four.
+PAIR_HEIGHT = CHART_HEIGHT // 2
 
 # The bar a quota is drawn as in the terminal: how wide it is, and the
 # glyphs for the part in use and the part still free.
@@ -1074,12 +1092,15 @@ def output_telemetry(telemetry):
     if not telemetry['instances']:
         console.print(Text('  the project runs no instances', style='dim'))
         return
-    for name, group in TELEMETRY_CHARTS:
-        if name not in telemetry['groups']:
+    for group, title, series in TELEMETRY_CHARTS:
+        if group not in telemetry['groups']:
             continue
-        scale = chart_scale(telemetry, group)
-        for title, key, style in group:
-            output_chart(title, telemetry, key, style, scale)
+        scale = chart_scale(telemetry, series)
+        if len(series) > 1:
+            output_paired_chart(title, telemetry, series, scale)
+            continue
+        _label, key, style = series[0]
+        output_chart(title, telemetry, key, style, scale)
 
 def output_chart(title, telemetry, key, style, scale):
     """
@@ -1176,9 +1197,163 @@ def output_chart(title, telemetry, key, style, scale):
         summary += extra
     console.print(Text(' ' * (gutter + 2) + summary, style='dim'))
 
-def chart_scale(telemetry, group):
+def output_paired_chart(title, telemetry, series, scale):
     """
-    The y axis that the charts of one group share: the divisor that
+    Draw two series against one another as one chart: the first above
+    the axis and the second below it, sharing the scale and the unit.
+
+    Each series gets half the rows of a single series chart, and a
+    cell can only be filled whole or by half, so a series resolves to
+    eight steps rather than sixty four. The shape and the comparison
+    are what the chart is for; the summary lines under it carry the
+    figures exactly.
+
+    Which series is which is read from the chart without colour, so
+    the chart survives being redirected to a file the way the rest of
+    the report does.
+    """
+    console.print()
+    found = [telemetry.get(key) or {} for _label, key, _style in series]
+    drawn = [[None if value is None else value / scale['divisor']
+              for value in (one.get('values') or [])] for one in found]
+    if not any(one.get('collected') for one in found):
+        metrics = ' or '.join(one.get('metric', key)
+                              for one, (_l, key, _s) in zip(found, series))
+        output_no_chart(title, telemetry, series[0][1],
+                        f"gnocchi returned no {metrics} for this project's "
+                        'instances in this period')
+        return
+
+    unit = scale['unit']
+    top = scale['top']
+    width = chart_width()
+    console.print(pair_head(title, series, unit))
+
+    gutter = max(len(format_value(top)), len(format_value(0)))
+    for row, (axis, line, style) in enumerate(pair_body(series, drawn, top,
+                                                        width)):
+        if row == PAIR_HEIGHT:
+            console.print(Text(f'{format_value(0):>{gutter}} ┼'
+                               + '─' * width, style='dim'))
+        console.print(Text(f'{axis:>{gutter}} ┤', style='dim')
+                      + Text(line, style=style))
+    console.print(Text(' ' * (gutter + 2)
+                       + axis_labels(telemetry['start'], telemetry['end'],
+                                     width),
+                       style='dim'))
+    naming = max(len(name) for name, _key, _style in series)
+    for index, (name, key, style) in enumerate(series):
+        line = Text(' ' * (gutter + 2))
+        line.append(f'{name:<{naming}}  ', style=style)
+        line.append(pair_summary(telemetry, key, drawn[index], unit,
+                                 console.width - gutter - naming - 4),
+                    style='dim')
+        console.print(line)
+
+def pair_body(series, drawn, top, width):
+    """
+    The rows of a paired chart as (axis label, glyphs, style), the
+    series above the axis first.
+
+    Only the two rows furthest from the axis carry a label, and both
+    carry the same one: the axis runs from the top of the scale down
+    to zero and back out to the top of it again.
+    """
+    label = format_value(top)
+    rows = []
+    for index, (_name, _key, style) in enumerate(series):
+        upward = index == 0
+        lines = pair_lines(resample(drawn[index], width), top, upward)
+        rows += [(label if row == (0 if upward else len(lines) - 1) else '',
+                  line, style)
+                 for row, line in enumerate(lines)]
+    return rows
+
+def pair_head(title, series, unit):
+    """
+    The heading of a paired chart, which has to say which series is
+    above the axis and which is below, since a chart redirected to a
+    file has no colour left to say it with.
+    """
+    names = [(name, style) for name, _key, style in series]
+    head = Text(f'{title}  ', style='bold')
+    long_form = (f'project total in {unit}, {names[0][0]} above the axis '
+                 f'and {names[1][0]} below')
+    if len(title) + 2 + len(long_form) > console.width:
+        head.append(f'{unit}, ', style='dim')
+        head.append(names[0][0], style=names[0][1])
+        head.append(' up / ', style='dim')
+        head.append(names[1][0], style=names[1][1])
+        head.append(' down', style='dim')
+        return head
+    head.append(f'project total in {unit}, ', style='dim')
+    head.append(names[0][0], style=names[0][1])
+    head.append(' above the axis and ', style='dim')
+    head.append(names[1][0], style=names[1][1])
+    head.append(' below', style='dim')
+    return head
+
+def pair_summary(telemetry, key, values, unit, room):
+    """
+    The figures of one series of a paired chart, which is too coarse
+    to be read for them, or why the series has none. `room` is how
+    many columns are left for the line after the series name.
+    """
+    found = telemetry.get(key) or {}
+    present = [value for value in values if value is not None]
+    if not present:
+        return f"no {found.get('metric', key)} measures in this period"
+    average = sum(present) / len(present)
+    summary = (f'min {format_value(min(present))}   '
+               f'avg {format_value(average)}   '
+               f'max {format_value(max(present))} {unit}')
+    for clause in chart_clauses(telemetry, key, average):
+        # Only while they fit, the way a single series chart stops at
+        # the first clause that does not.
+        extra = f'   ·   {clause}'
+        if len(summary) + len(extra) > room:
+            break
+        summary += extra
+    return summary
+
+def pair_lines(columns, top, upward):
+    """
+    One series of a paired chart as rows of glyphs, in the order they
+    are printed: for the series above the axis the row furthest from
+    it first, for the one below the axis the row nearest it first.
+
+    Anything above zero is given at least one step, the way a single
+    series chart gives it at least one eighth, so that a quiet series
+    shows as a sliver rather than as a gap in the data.
+    """
+    steps = PAIR_HEIGHT * 2
+    scale = steps / top if top > 0 else 0
+    heights = []
+    for value in columns:
+        if value is None or value <= 0:
+            heights.append(0)
+        else:
+            heights.append(min(steps, max(1, round(value * scale))))
+    part = PAIR_UP if upward else PAIR_DOWN
+    distances = (range(PAIR_HEIGHT, 0, -1) if upward
+                 else range(1, PAIR_HEIGHT + 1))
+    return [''.join(pair_cell(height, distance, part) for height in heights)
+            for distance in distances]
+
+def pair_cell(height, distance, part):
+    """
+    One cell of a paired chart, in the row `distance` rows from the
+    axis: filled whole, filled by half from the axis side, or blank.
+    """
+    if height >= distance * 2:
+        return PAIR_FULL
+    if height == distance * 2 - 1:
+        return part
+    return ' '
+
+def chart_scale(telemetry, series):
+    """
+    The y axis that the series of one chart share: the divisor that
     converts the collected values to the unit they are drawn in, that
     unit, and the top of the axis.
 
@@ -1194,10 +1369,10 @@ def chart_scale(telemetry, group):
     peak = 0.0
     ceiling_peak = 0.0
     unit = ''
-    for _title, key, _style in group:
-        series = telemetry.get(key) or {}
-        unit = series.get('unit') or unit
-        values = [value for value in (series.get('values') or [])
+    for _label, key, _style in series:
+        found = telemetry.get(key) or {}
+        unit = found.get('unit') or unit
+        values = [value for value in (found.get('values') or [])
                   if value is not None]
         if values:
             peak = max(peak, max(values))
@@ -1605,73 +1780,118 @@ def pdf_tables(report):
 def pdf_charts(telemetry):
     """
     One entry per chart, with the plot already drawn and every figure
-    already formatted.
+    already formatted. A chart of two series carries both under
+    'series', and the template lays a figure line out for each.
 
     The scale, the ceiling and the summary clauses come from the same
     functions the terminal charts use, so the two renderings cannot
     drift apart in what they claim.
     """
     charts = []
-    for group, specs in TELEMETRY_CHARTS:
+    for group, title, specs in TELEMETRY_CHARTS:
         if group not in (telemetry.get('groups') or []):
             continue
         scale = chart_scale(telemetry, specs)
-        for title, key, style in specs:
-            series = telemetry.get(key) or {}
-            if not series.get('collected'):
-                charts.append({'title': title, 'empty': 'no measures',
-                               'metric': series.get('metric', key)})
-                continue
-            # Scaled before anything is computed from them, so that
-            # every figure on the chart is in the unit on its axis.
-            # output_chart() divides in the same place.
-            values = [value / scale['divisor']
-                      for value in (series.get('values') or [])
-                      if value is not None]
-            average = sum(values) / len(values) if values else None
+        found = [telemetry.get(key) or {} for _label, key, _style in specs]
+        paired = len(specs) > 1
+        if not any(one.get('collected') for one in found):
             charts.append({
-                'title': title,
-                'metric': series['metric'],
-                'svg': plot_svg(telemetry, key, scale, style),
-                'unit': scale['unit'],
-                'top': format_value(scale['top']),
-                'low': format_value(min(values)) if values else 'n/a',
-                'average': format_value(average) if values else 'n/a',
-                'peak': format_value(max(values)) if values else 'n/a',
-                'reporting': f"{series['reporting']} of "
-                             f"{telemetry['instances']} instances",
-                'clauses': chart_clauses(telemetry, key, average)})
+                'title': title, 'empty': 'no measures',
+                'metric': ' or '.join(one.get('metric', key) for one, (
+                    _l, key, _s) in zip(found, specs))})
+            continue
+        charts.append({
+            'title': title,
+            # A pair names its metrics on its figure lines, one each.
+            'metric': '' if paired else found[0]['metric'],
+            'paired': paired,
+            'svg': plot_svg(telemetry, specs, scale),
+            'unit': scale['unit'],
+            'top': format_value(scale['top']),
+            'series': [pdf_series(telemetry, spec, scale, paired)
+                       for spec in specs]})
     return charts
 
-def plot_svg(telemetry, key, scale, style):
+def pdf_series(telemetry, spec, scale, paired):
     """
-    Draw one series, and its ceiling if it has one, as an svg.
+    One series' figures under a chart. A series of a pair names its
+    own metric, since the heading can only name one.
+    """
+    label, key, style = spec
+    found = telemetry.get(key) or {}
+    # Scaled before anything is computed from them, so that every
+    # figure is in the unit on the axis. output_chart() divides in the
+    # same place.
+    values = [value / scale['divisor']
+              for value in (found.get('values') or [])
+              if value is not None]
+    entry = {'label': label, 'colour': PLOT_COLOURS.get(style, '#333333'),
+             'metric': found.get('metric', key) if paired else ''}
+    if not values:
+        entry['empty'] = f"no {found.get('metric', key)} measures"
+        return entry
+    average = sum(values) / len(values)
+    entry.update({'low': format_value(min(values)),
+                  'average': format_value(average),
+                  'peak': format_value(max(values)),
+                  'reporting': f"{found['reporting']} of "
+                               f"{telemetry['instances']} instances",
+                  'clauses': chart_clauses(telemetry, key, average)})
+    return entry
+
+def plot_svg(telemetry, specs, scale):
+    """
+    Draw a chart as an svg: one series filling up from the bottom, or
+    two filling away from an axis across the middle.
+
+    The svg carries no text: the axis labels are html around it, so
+    that they are typeset with the rest of the document.
+    """
+    paired = len(specs) > 1
+    base = PLOT_HEIGHT / 2 if paired else PLOT_HEIGHT
+    parts = [f'<svg viewBox="0 0 {PLOT_WIDTH} {PLOT_HEIGHT}" '
+             f'preserveAspectRatio="none" class="plot">']
+    for index, spec in enumerate(specs):
+        parts += plot_series(telemetry, spec, scale, base,
+                             down=paired and index > 0)
+    if paired:
+        parts.append(f'<line x1="0" y1="{base}" x2="{PLOT_WIDTH}" '
+                     f'y2="{base}" stroke="#999" stroke-width="0.8"/>')
+    parts.append('</svg>')
+    return ''.join(parts)
+
+def plot_series(telemetry, spec, scale, base, down=False):
+    """
+    One series of a plot, and its ceiling if it has one, as svg parts.
+    The series fills from y=base, away from it, over the pixels
+    between base and the edge it grows towards.
 
     A gap in the data breaks the line rather than being drawn as zero,
-    which is why each run of consecutive measures becomes a path of its
-    own. The svg carries no text: the axis labels are html around it,
-    so that they are typeset with the rest of the document.
+    which is why each run of consecutive measures becomes a path of
+    its own.
     """
+    _label, key, style = spec
     series = telemetry.get(key) or {}
     values = series.get('values') or []
     top = scale['top'] or 1.0
     divisor = scale['divisor']
+    span = PLOT_HEIGHT - base if down else base
 
     def point(index, value):
         count = max(len(values) - 1, 1)
         x = index / count * PLOT_WIDTH
-        y = PLOT_HEIGHT - min(value / divisor / top, 1.0) * PLOT_HEIGHT
+        reach = min(value / divisor / top, 1.0) * span
+        y = base + reach if down else base - reach
         return f'{x:.1f},{y:.1f}'
 
     colour = PLOT_COLOURS.get(style, '#333333')
-    parts = [f'<svg viewBox="0 0 {PLOT_WIDTH} {PLOT_HEIGHT}" '
-             f'preserveAspectRatio="none" class="plot">']
+    parts = []
     for run in runs_of(values):
         points = ' '.join(point(index, value) for index, value in run)
         first_x = point(run[0][0], 0.0).split(',')[0]
         last_x = point(run[-1][0], 0.0).split(',')[0]
-        parts.append(f'<polygon points="{first_x},{PLOT_HEIGHT} {points} '
-                     f'{last_x},{PLOT_HEIGHT}" fill="{colour}" '
+        parts.append(f'<polygon points="{first_x},{base:g} {points} '
+                     f'{last_x},{base:g}" fill="{colour}" '
                      f'fill-opacity="0.18"/>')
         parts.append(f'<polyline points="{points}" fill="none" '
                      f'stroke="{colour}" stroke-width="2"/>')
@@ -1685,8 +1905,7 @@ def plot_svg(telemetry, key, scale, style):
         parts.append(f'<polyline points="{points}" fill="none" '
                      f'stroke="{CEILING_COLOUR}" stroke-width="1.5" '
                      f'stroke-dasharray="6 4"/>')
-    parts.append('</svg>')
-    return ''.join(parts)
+    return parts
 
 def runs_of(values):
     """
