@@ -280,6 +280,15 @@ QUOTA_BAR_FREE = '░'
 # python.
 PDF_TEMPLATE = 'config/templates/report2.html.j2'
 
+# The sections the pdf is divided into, in order, as (key, title).
+# Everything the report holds belongs to one of them. A section with
+# nothing in it is left out and the rest are renumbered, so the numbers
+# in the table of contents always run 1, 2, 3 with no gap where a
+# section the project has nothing for would have been.
+PDF_SECTIONS = (('info', 'Key information'),
+                ('telemetry', 'Telemetry'),
+                ('resources', 'Resources'))
+
 # Page geometry of a plot, in the svg's own user units. The svg is
 # scaled to the column by css, so these only set the aspect ratio and
 # how fine the line is relative to it.
@@ -1636,15 +1645,19 @@ def output_pdf(report, path):
                       autoescape=select_autoescape(['html', 'j2']),
                       trim_blocks=True, lstrip_blocks=True)
     template = env.get_template(PDF_TEMPLATE)
+    quotas = pdf_quotas(report.get('quotas') or {})
+    charts = pdf_charts(report.get('telemetry') or {})
+    tables = pdf_tables(report)
     html = template.render(
         metadata=report['metadata'],
         fields=pdf_metadata(report['metadata']),
         users=pdf_users(report),
         counts=pdf_counts(report),
-        quotas=pdf_quotas(report.get('quotas') or {}),
-        tables=pdf_tables(report),
+        quotas=quotas,
+        tables=tables,
         telemetry=report.get('telemetry'),
-        charts=pdf_charts(report.get('telemetry') or {}),
+        charts=charts,
+        sections=pdf_outline(quotas, charts, tables),
         generated=fmt_time(datetime.now(timezone.utc)))
     # base_url lets the template reach a logo or a stylesheet by a path
     # relative to the repo, and weasyprint refuses to guess one.
@@ -1653,6 +1666,52 @@ def output_pdf(report, path):
     except OSError as exc:
         himutils.fatal(f'could not write {path}: {exc}')
     console.print(f'wrote {path}')
+
+def pdf_outline(quotas, charts, tables):
+    """
+    Number the sections of the pdf and give every heading an anchor.
+
+    The headings and the table of contents are numbered from this one
+    structure, so the two cannot come to disagree. The page numbers are
+    left to css: an entry in the contents links to the anchor of its
+    heading, and weasyprint resolves target-counter() once it knows
+    which page the heading landed on.
+
+    A section nothing belongs to is left out, and so is a subsection:
+    a report without telemetry is numbered 1, 2 rather than 1, 3. Each
+    chart and table is stamped with the number and anchor of its own
+    subsection, since the template lays those out in a loop and cannot
+    look them up.
+    """
+    holds = {'info': [('project', 'Project')]
+                     + ([('quotas', 'Quotas')] if quotas else []),
+             'telemetry': [(chart['group'], chart['title'])
+                           for chart in charts],
+             'resources': [(table['key'], table['title'])
+                           for table in tables]}
+    # Keyed by the subsection each belongs to, which is the only name
+    # the outline knows them by.
+    carriers = {chart['group']: chart for chart in charts}
+    carriers.update({table['key']: table for table in tables})
+    sections = {}
+    for key, title in PDF_SECTIONS:
+        if not holds[key]:
+            continue
+        number = len(sections) + 1
+        heads = {}
+        for index, (part, name) in enumerate(holds[key], start=1):
+            head = {'number': f'{number}.{index}',
+                    'title': name,
+                    'anchor': f'sec-{key}-{part}'}
+            heads[part] = head
+            if part in carriers:
+                carriers[part]['number'] = head['number']
+                carriers[part]['anchor'] = head['anchor']
+        sections[key] = {'number': str(number),
+                         'title': title,
+                         'anchor': f'sec-{key}',
+                         'heads': heads}
+    return sections
 
 def pdf_metadata(metadata):
     """The metadata block, as (label, value) in the printed order."""
@@ -1767,6 +1826,7 @@ def pdf_tables(report):
         if not rows:
             continue
         tables.append({
+            'key': key,
             'title': title,
             'wide': len(columns) >= PDF_WIDE_COLUMNS,
             'columns': [{'label': name.capitalize(),
@@ -1796,11 +1856,13 @@ def pdf_charts(telemetry):
         paired = len(specs) > 1
         if not any(one.get('collected') for one in found):
             charts.append({
+                'group': group,
                 'title': title, 'empty': 'no measures',
                 'metric': ' or '.join(one.get('metric', key) for one, (
                     _l, key, _s) in zip(found, specs))})
             continue
         charts.append({
+            'group': group,
             'title': title,
             # A pair names its metrics on its figure lines, one each.
             'metric': '' if paired else found[0]['metric'],

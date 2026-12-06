@@ -1,6 +1,10 @@
 {# Layout of the pdf report. Given a view model by output_pdf(): every
-   figure here is already a string, so that no arithmetic happens in
-   the template and the pdf cannot disagree with the terminal. #}
+   figure here is already a string, and every heading already carries
+   its number and anchor, so that no arithmetic happens in the template
+   and the pdf cannot disagree with the terminal. #}
+{% macro head(level, entry) %}
+<h{{ level }} id="{{ entry.anchor }}"><span class="num">{{ entry.number }}</span> {{ entry.title }}</h{{ level }}>
+{% endmacro %}
 <!doctype html>
 <html lang="en">
 <head>
@@ -18,13 +22,43 @@
   body { font: 9.5pt/1.45 "DejaVu Sans", sans-serif; color: #222; }
   h1 { font-size: 19pt; margin: 0 0 1mm 0; }
   h1 .id { font-size: 9pt; font-weight: normal; color: #777; }
-  h2 { font-size: 11.5pt; margin: 7mm 0 2mm 0; padding-bottom: 1mm;
+  /* A numbered section heading. Each section opens a page, so the
+     heading needs no space above it. */
+  h2 { font-size: 14pt; margin: 0 0 3mm 0; padding-bottom: 1mm;
        border-bottom: 0.4pt solid #bbb; break-after: avoid; }
-  h3 { font-size: 10pt; margin: 0 0 1mm 0; break-after: avoid; }
+  h3 { font-size: 11pt; margin: 7mm 0 2mm 0; padding-bottom: 0.8mm;
+       border-bottom: 0.2pt solid #ddd; break-after: avoid; }
+  h2 + h3 { margin-top: 1mm; }
+  h4 { font-size: 9.5pt; margin: 3mm 0 1mm 0; break-after: avoid; }
   h3 .metric { font-weight: normal; color: #777; font-size: 8pt; }
+  /* The number of a heading, set apart from its title so that a
+     heading reads as a title first and a number second. */
+  .num { color: #888; font-weight: normal; }
   /* break-after keeps a heading and its line of context with what they
      introduce, instead of being left behind at the foot of a page. */
   p.desc { margin: 0 0 3mm 0; color: #444; break-after: avoid; }
+
+  /* Table of contents. The page numbers are not written here: each
+     entry links to its heading and target-counter() fills in the page
+     the heading ended up on, so the contents cannot go stale. */
+  nav.toc { margin-top: 12mm; }
+  nav.toc h2 { font-size: 11.5pt; }
+  nav.toc ul { list-style: none; margin: 0; padding: 0; }
+  nav.toc li { margin: 1.2mm 0; font-weight: bold; }
+  nav.toc li.part { margin: 0.6mm 0 0.6mm 6mm; font-size: 8.5pt;
+                    font-weight: normal; color: #444; }
+  nav.toc a { color: inherit; text-decoration: none; }
+  nav.toc a::after { content: leader('.') target-counter(attr(href), page);
+                     color: #999; font-weight: normal; }
+  nav.toc .num { display: inline-block; min-width: 5mm; }
+  nav.toc li.part .num { min-width: 7mm; }
+
+  /* One section to a page, so that the page numbers in the contents
+     point at a section start and not into the middle of one. The
+     first section follows the title straight on when there are no
+     contents, rather than leaving a page with a title alone on it. */
+  section.level1 { break-before: page; }
+  section.level1.opening { break-before: auto; margin-top: 8mm; }
 
   /* The metadata block: a two column list that may not be split. */
   table.fields { border-collapse: collapse; width: 100%; }
@@ -92,7 +126,30 @@
 <p class="desc">{{ metadata.description }}</p>
 {% endif %}
 
-<h2>Project</h2>
+{% set contents = sections | length > 1 %}
+{% if contents %}
+<nav class="toc">
+  <h2>Contents</h2>
+  <ul>
+    {% for section in sections.values() %}
+    <li>
+      <a href="#{{ section.anchor }}"><span class="num">{{ section.number }}</span> {{ section.title }}</a>
+    </li>
+    {% for part in section.heads.values() %}
+    <li class="part">
+      <a href="#{{ part.anchor }}"><span class="num">{{ part.number }}</span> {{ part.title }}</a>
+    </li>
+    {% endfor %}
+    {% endfor %}
+  </ul>
+</nav>
+{% endif %}
+
+{% if sections.info %}
+<section class="level1{% if not contents %} opening{% endif %}" id="{{ sections.info.anchor }}">
+{{ head(2, sections.info) }}
+
+{{ head(3, sections.info.heads.project) }}
 <table class="fields">
   {% for label, value in fields %}
   <tr><th>{{ label }}</th><td>{{ value }}</td></tr>
@@ -106,10 +163,10 @@
 </table>
 
 {% if quotas %}
-<h2>Quotas</h2>
+{{ head(3, sections.info.heads.quotas) }}
 {% for block in quotas %}
 <section class="quota">
-  <h3>{{ block.region }}</h3>
+  <h4>{{ block.region }}</h4>
   <table class="pies"><tr>
     {% for pie in block.pies %}
     <td>
@@ -127,17 +184,23 @@
 </section>
 {% endfor %}
 {% endif %}
+</section>
+{% endif %}
 
-{% if telemetry %}
-<h2>Usage {{ telemetry.start }} to {{ telemetry.end }} UTC</h2>
+{% if sections.telemetry %}
+<section class="level1" id="{{ sections.telemetry.anchor }}">
+{{ head(2, sections.telemetry) }}
 <p class="desc">
+  {{ telemetry.start }} to {{ telemetry.end }} UTC
+  <span class="sep">&middot;</span>
   {{ telemetry.instances }} instance(s),
   {{ telemetry.allocated_vcpus }} allocated vCPUs,
   {{ '%.0f' | format(telemetry.allocated_memory_mib / 1024) }} GiB allocated memory.
 </p>
 {% for chart in charts %}
 <section class="chart">
-  <h3>{{ chart.title }} <span class="metric">{{ chart.metric }}</span></h3>
+  <h3 id="{{ chart.anchor }}"><span class="num">{{ chart.number }}</span> {{ chart.title }}
+    <span class="metric">{{ chart.metric }}</span></h3>
   {% if chart.empty %}
   <p class="empty">{{ chart.empty }}</p>
   {% else %}
@@ -174,11 +237,15 @@
   {% endif %}
 </section>
 {% endfor %}
+</section>
 {% endif %}
 
+{% if sections.resources %}
+<section class="level1" id="{{ sections.resources.anchor }}">
+{{ head(2, sections.resources) }}
 {% for table in tables %}
 <section{% if table.wide %} class="wide"{% endif %}>
-<h2>{{ table.title }}</h2>
+<h3 id="{{ table.anchor }}"><span class="num">{{ table.number }}</span> {{ table.title }}</h3>
 <table class="rows">
   <thead><tr>
     {% for column in table.columns %}
@@ -197,6 +264,8 @@
 </table>
 </section>
 {% endfor %}
+</section>
+{% endif %}
 
 </body>
 </html>
